@@ -8,6 +8,7 @@ mod ipc;
 mod pty;
 mod render_guard;
 mod state;
+mod transcripts;
 mod updater;
 
 use std::sync::Arc;
@@ -75,6 +76,12 @@ pub fn run() {
             // Filesystem
             ipc::fs_list_dir,
             ipc::fs_native_pick,
+            // Saved sessions on another machine (bundle files + claude transcripts)
+            transcripts::claude_transcript_read,
+            transcripts::claude_transcript_write,
+            transcripts::session_paths_info,
+            transcripts::session_bundle_save,
+            transcripts::session_bundle_open,
             // Git
             ipc::git_info,
             ipc::git_worktree_create,

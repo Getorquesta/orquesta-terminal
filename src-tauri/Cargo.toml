@@ -1,6 +1,6 @@
 [package]
 name = "orquesta-terminal"
-version = "0.1.43"
+version = "0.1.44"
 edition = "2021"
 
 [lib]
@@ -51,6 +51,10 @@ which      = "7"
 regex      = "1"
 log        = "0.4"
 env_logger = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+# kill(2) on a pane's process group (pty::kill_session).
+libc = "0.2"
 
 [features]
 default = ["custom-protocol"]

@@ -12,6 +12,8 @@ pub struct PtySession {
     pub cli_type: String,
     pub cwd: String,
     pub pid: Option<u32>,
+    /// Terminates the child where a hangup is not enough (see pty::kill_session).
+    pub killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     // The PTY's current size. A shared viewer has to render at exactly this
     // geometry: TUI apps redraw by "move up N lines and erase", counting lines
     // against THIS width, so a viewer of a different width under-erases and

@@ -3408,6 +3408,7 @@ function AgentGridInner({
         {/* Saved sessions — named snapshots of every open pane, restorable later. */}
         <SnapshotMenu
           openPanes={cells.length}
+          storageKey={key}
           onSave={saveSession}
           onRestore={restoreSession}
           onOpenChange={(o) => { if (o) { setViewMenuOpen(false); setAddMenuOpen(false) } }}

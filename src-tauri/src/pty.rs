@@ -143,6 +143,15 @@ fn strip_mount_paths(value: &str, appdir: Option<&str>, mount_prefix: &str) -> S
 /// own vars, prefer any `<VAR>_ORIG` backup the runtime stashed, and strip mount
 /// path segments from the rest (dropping vars that end up empty). Outside an
 /// AppImage the environment is passed through unchanged.
+/// See [`build_pty_env`]. Auth and config vars (CLAUDE_CODE_OAUTH_TOKEN, …)
+/// are not on this list and pass through.
+const CLAUDE_SESSION_MARKERS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+];
+
 fn build_pty_env(env_extras: &[(String, String)]) -> Vec<(String, String)> {
     const MOUNT_PREFIX: &str = "/tmp/.mount_";
     // Variables the AppImage runtime uses for its own bookkeeping — never forward.
@@ -153,6 +162,13 @@ fn build_pty_env(env_extras: &[(String, String)]) -> Vec<(String, String)> {
 
     let mut result: Vec<(String, String)> = Vec::new();
     for (k, v) in std::env::vars() {
+        // Markers a Claude Code session sets for its own children. If the app
+        // was launched from inside one, a claude pane would inherit them and
+        // run as a "child session" with transcript saving off — so its
+        // conversation could never be resumed or moved to another machine.
+        if CLAUDE_SESSION_MARKERS.contains(&k.as_str()) {
+            continue;
+        }
         if !is_appimage {
             result.push((k, v));
             continue;
@@ -408,6 +424,7 @@ pub async fn spawn_session(
         .map_err(|e| format!("Failed to spawn {cmd}: {e}"))?;
 
     let pid = child.process_id();
+    let killer = child.clone_killer();
 
     // Clone master for writing (stored in state)
     let writer = pair
@@ -432,6 +449,7 @@ pub async fn spawn_session(
                 cli_type: cli_type.clone(),
                 cwd: work_dir.clone(),
                 pid,
+                killer: Some(killer),
                 cols,
                 rows,
             },
@@ -629,12 +647,111 @@ pub fn resize_session(
     Ok(())
 }
 
-/// Kill a PTY session cleanly.
+/// Kill a PTY session.
+///
+/// Dropping the PtySession closes the PTY master, so the process gets SIGHUP.
+/// That is not enough on its own: claude catches SIGHUP and keeps running, so
+/// closing or restoring over a claude pane left an orphan claude behind — a
+/// second process on the same conversation, both writing its transcript. After
+/// a short grace period whatever is still alive in the pane's process group is
+/// sent SIGTERM, then SIGKILL (Windows: TerminateProcess).
 pub fn kill_session(session_id: &str, state: &AppState) -> Result<(), String> {
-    let mut sessions = state.sessions.lock().unwrap();
-    // Dropping the PtySession closes the writer → PTY master → process gets SIGHUP
-    sessions.remove(session_id);
+    let removed = state.sessions.lock().unwrap().remove(session_id);
+    if let Some(session) = removed {
+        // The rest of the session (writer, master) drops at the end of this
+        // block: that is the hangup.
+        let (pid, killer) = {
+            let s = session;
+            (s.pid, s.killer)
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(HANGUP_GRACE);
+            #[cfg(unix)]
+            {
+                drop(killer);
+                if let Some(pid) = pid {
+                    terminate_group(pid, TERM_GRACE);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                if let Some(mut k) = killer {
+                    let _ = k.kill();
+                }
+            }
+        });
+    }
     Ok(())
+}
+
+/// How long a pane gets to exit on SIGHUP before it is terminated.
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long SIGTERM gets before SIGKILL.
+const TERM_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// SIGTERM, then SIGKILL, the process group led by `pid` (portable-pty runs
+/// every child under setsid, so the pane's pid is its group id). Returns
+/// whether anything was still alive to signal.
+#[cfg(unix)]
+pub(crate) fn terminate_group(pid: u32, grace: std::time::Duration) -> bool {
+    let Ok(pgid) = i32::try_from(pid) else { return false };
+    if pgid <= 1 {
+        return false;
+    }
+    let alive = || unsafe { libc::kill(-pgid, 0) } == 0;
+    if !alive() {
+        return false;
+    }
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !alive() {
+            return true;
+        }
+    }
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    true
+}
+
+#[cfg(all(test, unix))]
+mod kill_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    fn spawn_hup_ignoring_group() -> std::process::Child {
+        // Its own process group, ignoring SIGHUP like claude does.
+        std::process::Command::new("sh")
+            .args(["-c", "trap '' HUP; sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn terminates_a_group_that_ignores_hangup() {
+        let mut child = spawn_hup_ignoring_group();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        unsafe { libc::kill(-(pid as i32), libc::SIGHUP) };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(child.try_wait().unwrap().is_none(), "should survive SIGHUP");
+        assert!(terminate_group(pid, std::time::Duration::from_millis(500)));
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        // The backgrounded sleep in the same group is gone too.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_ne!(unsafe { libc::kill(-(pid as i32), 0) }, 0);
+    }
+
+    #[test]
+    fn leaves_dead_groups_alone() {
+        let mut child = std::process::Command::new("true").process_group(0).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!terminate_group(pid, std::time::Duration::from_millis(100)));
+    }
 }
 
 #[cfg(test)]
