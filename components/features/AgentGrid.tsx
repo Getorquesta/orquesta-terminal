@@ -75,6 +75,11 @@ import { useKeyLabels } from '@/lib/platform'
 import { gitWorktreeCreate, gitWorktreeRemove, type PaneWorktree, type ReviewNote } from '@/lib/git'
 import { PaneProjectChip, useGitInfo } from './PaneProject'
 import { DiffReview } from './DiffReview'
+import { SnapshotMenu } from './SnapshotMenu'
+import {
+  saveSnapshot, loadScrollback, remapPaneIds, newConversationId,
+  SCROLLBACK_LINES, MAX_PANE_BYTES, type SavedSnapshot,
+} from '@/lib/snapshots'
 import '@xterm/xterm/css/xterm.css'
 
 export interface HostedProject {
@@ -90,7 +95,12 @@ interface GridCell {
   hostedProjectId?: string
   /** Imported panes start their PTY in this working directory. */
   cwd?: string
-  /** For imported CLI sessions: resume this session id (e.g. `claude --resume <id>`). */
+  /**
+   * claude panes: the conversation this pane runs. Imported sessions bring
+   * theirs; every other claude pane gets a uuid at spawn (`--session-id`), so a
+   * reload or a restored snapshot continues it with `--resume`. Cleared when
+   * the pane changes folder or CLI.
+   */
   resumeId?: string
   /**
    * Set when this pane streams a PTY from a CLOUD agent instead of running one
@@ -200,7 +210,20 @@ interface CellApi {
   tail: () => string
   /** Open the find bar. Optional: a hot-reloaded pane may predate it. */
   search?: () => void
+  /**
+   * This pane's buffer (scrollback + screen) serialized with its colours, for
+   * a saved session. '' when it doesn't fit MAX_PANE_BYTES even trimmed.
+   */
+  serialize?: () => string
 }
+
+/**
+ * Scrollback a restored snapshot hands to the pane that will show it, keyed by
+ * the NEW cell id. Read (not consumed) when the pane's terminal initialises, so
+ * a StrictMode double-mount still gets it; dropped with the pane or on the next
+ * restore.
+ */
+const restoredScrollback = new Map<string, { text: string; label: string }>()
 
 /**
  * Searchable hosted-project picker for a pane header. A plain <select> is
@@ -396,8 +419,10 @@ interface TerminalCellProps {
   hostedProjectId?: string
   /** Imported panes: working directory to spawn the PTY in. */
   cwd?: string
-  /** Imported panes: resume this CLI session id (e.g. claude --resume). */
+  /** claude panes: the conversation id this pane resumes (or starts with). */
   resumeId?: string
+  /** A claude pane was given a conversation id at spawn — store it on the cell. */
+  onResumeIdChange: (id: string) => void
   /** This pane's project already has a local daemon (this machine is its agent). */
   daemonRunning?: boolean
   onClose: () => void
@@ -445,7 +470,7 @@ interface TerminalCellProps {
 
 function TerminalCell({
   cellId, socket, cliType, name, autoName, fontSize, opacity, hostedApiUrl, hostedToken, hostedUserId,
-  hostedProjects, hostedProjectId, cwd, resumeId, daemonRunning,
+  hostedProjects, hostedProjectId, cwd, resumeId, onResumeIdChange, daemonRunning,
   onClose, onCliTypeChange, onRename, onHostedProjectChange, onMakeAgent, onPickFolder, onFocusCell, onNew, onArrange, onZoom, registerApi,
   onActivity, onFinished, onUserInput, onSubmit, onPromptTyped, onProgramStatus, queueState,
   worktree, worktreeBusy, worktreeError, onIsolate, onRemoveWorktree, reviewNotes, onReviewNotesChange,
@@ -564,8 +589,8 @@ function TerminalCell({
 
   // Latest callbacks in refs so the (heavy) init effect never re-runs when a
   // parent handler's identity changes — only cellId/socket/cliType restart it.
-  const cbRef = useRef({ onClose, onFocusCell, onNew, onArrange, onZoom, registerApi, onActivity, onFinished, onUserInput, onSubmit, onPromptTyped, onProgramStatus })
-  cbRef.current = { onClose, onFocusCell, onNew, onArrange, onZoom, registerApi, onActivity, onFinished, onUserInput, onSubmit, onPromptTyped, onProgramStatus }
+  const cbRef = useRef({ onClose, onFocusCell, onNew, onArrange, onZoom, registerApi, onActivity, onFinished, onUserInput, onSubmit, onPromptTyped, onProgramStatus, onResumeIdChange })
+  cbRef.current = { onClose, onFocusCell, onNew, onArrange, onZoom, registerApi, onActivity, onFinished, onUserInput, onSubmit, onPromptTyped, onProgramStatus, onResumeIdChange }
   const search = useTerminalSearch()
   const fontRef = useRef(fontSize)
   fontRef.current = fontSize
@@ -602,6 +627,7 @@ function TerminalCell({
       const xtermModule = await import('@xterm/xterm')
       const { FitAddon } = await import('@xterm/addon-fit')
       const { WebLinksAddon } = await import('@xterm/addon-web-links')
+      const { SerializeAddon } = await import('@xterm/addon-serialize')
 
       // Wait for the self-hosted Geist Mono webface so xterm measures glyph
       // widths against the real font (avoids the misaligned-cursor artifact
@@ -634,8 +660,10 @@ function TerminalCell({
         // opener like every other external link (lib/open-external.ts).
         void openExternal(uri)
       })
+      const serializeAddon = new SerializeAddon()
       term.loadAddon(fitAddon)
       term.loadAddon(webLinksAddon)
+      term.loadAddon(serializeAddon)
       void search.attach(term)
       term.open(containerRef.current)
       // GPU (or at least canvas) painting instead of xterm's default DOM
@@ -690,6 +718,17 @@ function TerminalCell({
         // What the agent last said — the board turns this into the card's result.
         tail: () => readScreen(),
         search: search.open,
+        // Alt-screen and terminal modes are left out: replayed into a fresh
+        // terminal they would switch it into a TUI frame nobody is drawing.
+        serialize: () => {
+          for (const lines of [SCROLLBACK_LINES, 1000, 400]) {
+            try {
+              const text = serializeAddon.serialize({ scrollback: lines, excludeAltBuffer: true, excludeModes: true })
+              if (new TextEncoder().encode(text).length <= MAX_PANE_BYTES) return text
+            } catch { return '' }
+          }
+          return ''
+        },
       })
 
       // ── Clipboard: xterm has no copy/paste by default in the browser. ──
@@ -780,6 +819,14 @@ function TerminalCell({
         return true
       })
 
+      // A restored snapshot's scrollback goes in first, under a divider, so the
+      // new session's output starts below what the pane showed when saved.
+      const restored = restoredScrollback.get(cellId)
+      if (restored) {
+        term.write(restored.text)
+        term.write('\x1b[0m\r\n')
+        term.writeln(`\x1b[2m──── restored from "${restored.label.replace(/[\x00-\x1f\x7f]/g, '')}" ────\x1b[0m`)
+      }
       term.writeln('\x1b[32mOrquesta Terminal\x1b[0m')
       term.writeln('\x1b[90mConnecting…\x1b[0m')
       term.writeln('')
@@ -789,9 +836,16 @@ function TerminalCell({
         sessionIdRef.current = sessionId
         bootedRef.current = false
         setBranch(null)
-        if (reconnect) {
-          importRef.current.resumeId = undefined  // don't retry a dead resume
-          term.writeln('\r\n\x1b[32m[new session]\x1b[0m')
+        if (reconnect) term.writeln('\r\n\x1b[32m[new session]\x1b[0m')
+        // Every claude pane runs a conversation whose id the app knows: the
+        // cell's own (imported, or assigned earlier), else a new uuid passed as
+        // --session-id and stored on the cell. The Rust side resumes it when
+        // claude has a transcript for it and starts it fresh otherwise, so a
+        // reconnect continues the same conversation instead of a stale one.
+        if (cliType === 'claude' && !importRef.current.resumeId) {
+          const id = newConversationId()
+          importRef.current.resumeId = id
+          cbRef.current.onResumeIdChange(id)
         }
         // Per-CLI launch config from Settings (skip-permissions flag + extra args).
         const launch = launchConfigFor(cliType)
@@ -2396,6 +2450,7 @@ function AgentGridInner({
 
   const removeCell = useCallback((id: string) => {
     cellApiRef.current.delete(id)
+    restoredScrollback.delete(id)
     forgetQueue(id)
     if (activeCellIdRef.current === id) { activeCellIdRef.current = null; setActiveCellId(null) }
     // Drop from the Lighting stage/queue; if it held the spotlight, hand off.
@@ -2501,8 +2556,65 @@ function AgentGridInner({
     rouletteTimersRef.current.push(setTimeout(hop, lightingRef.current ? 0 : 140))
   }, [defuseRoulette, startDeathCountdown])
 
+  // ── Saved sessions ─────────────────────────────────────────────────────────
+  // Save: the same shape the autosave writes, plus each pane's serialized
+  // buffer. Restore: replace the open panes with the snapshot's (fresh ids, so
+  // every pane mounts and spawns anew); claude panes come back via --resume.
+  const saveSession = useCallback((name: string, includeScrollback: boolean): string => {
+    const all = cellsRef.current
+    const scrollback: Record<string, string> = {}
+    let tooBig = 0
+    if (includeScrollback) {
+      for (const c of all) {
+        if (c.remote || c.desktop) continue
+        const api = cellApiRef.current.get(c.id)
+        const text = api?.serialize?.() ?? ''
+        if (text) scrollback[c.id] = text
+        else if (api?.serialize) tooBig++
+      }
+    }
+    const state: PersistShape = { v: 5, cells: all, layouts, viewMode, floatGeom, lighting, sidebarOpen, queueSort }
+    const { snapshot, skipped, scrollbackDropped } = saveSnapshot(name, key, state, scrollback)
+    const parts = [`Saved "${snapshot.name}" · ${snapshot.paneCount} pane${snapshot.paneCount === 1 ? '' : 's'}`]
+    if (scrollbackDropped) parts.push('scrollback not stored (storage full)')
+    else if (includeScrollback && skipped + tooBig > 0) parts.push(`scrollback skipped for ${skipped + tooBig} (too large)`)
+    return parts.join(' · ')
+  }, [key, layouts, viewMode, floatGeom, lighting, sidebarOpen, queueSort])
+
+  const restoreSession = useCallback((snap: SavedSnapshot) => {
+    const saved = snap as unknown as SavedSnapshot<PersistShape>
+    const buffers = loadScrollback(saved.id)
+    for (const c of [...cellsRef.current]) removeCell(c.id)
+    restoredScrollback.clear()
+    const { state, idMap } = remapPaneIds(saved.state, () => `cell-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    for (const [oldId, newId] of idMap) {
+      const text = buffers[oldId]
+      if (typeof text === 'string' && text) restoredScrollback.set(newId, { text, label: saved.name })
+    }
+    const nextCells = state.cells.filter((c) => c && typeof c.cliType === 'string')
+    const lg = (state.layouts?.lg || []) as LayoutItem[]
+    const nextLayouts: ResponsiveLayouts = lg.length === nextCells.length && nextCells.every((c) => lg.some((l) => l.i === c.id))
+      ? state.layouts
+      : { lg: buildTidyLayout(nextCells) }
+    cellsRef.current = nextCells
+    setCells(nextCells)
+    setLayouts(nextLayouts)
+    setFloatGeom((state.floatGeom || {}) as Record<string, FloatGeom>)
+    if (state.viewMode === 'grid' || state.viewMode === 'overlay') setViewMode(state.viewMode)
+    if (state.viewMode === 'overlay') setTimeout(() => ensureFloatGeoms(), 0)
+    setTimeout(() => cellApiRef.current.forEach((a) => a?.fit()), 150)
+    // ensureFloatGeoms is stable; declared for lint completeness.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [removeCell])
+
+  // A new CLI or folder means a new conversation: the old id belongs to the
+  // previous claude/cwd and `--resume` would not find it there.
   const setCellCli = useCallback((id: string, cliType: CliType) => {
-    setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cliType } : c)))
+    setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cliType, resumeId: undefined } : c)))
+  }, [])
+
+  const setCellResumeId = useCallback((id: string, resumeId: string) => {
+    setCells((prev) => prev.map((c) => (c.id === id && c.resumeId !== resumeId ? { ...c, resumeId } : c)))
   }, [])
 
   const setCellName = useCallback((id: string, name: string) => {
@@ -2515,7 +2627,7 @@ function AgentGridInner({
 
   const setCellCwd = useCallback((id: string, cwd: string) => {
     setCells((prev) => prev.map((c) => (c.id === id
-      ? { ...c, cwd, worktree: c.worktree && c.worktree.path === cwd ? c.worktree : undefined }
+      ? { ...c, cwd, resumeId: c.cwd === cwd ? c.resumeId : undefined, worktree: c.worktree && c.worktree.path === cwd ? c.worktree : undefined }
       : c)))
   }, [])
 
@@ -2538,7 +2650,7 @@ function AgentGridInner({
     try {
       const wt = await gitWorktreeCreate(cell.cwd, cell.name || autoNamesRef.current.get(id))
       const worktree: PaneWorktree = { path: wt.path, branch: wt.branch, base: wt.base, baseCommit: wt.baseCommit, root: wt.root }
-      setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cwd: wt.path, worktree, reviewNotes: undefined } : c)))
+      setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cwd: wt.path, worktree, reviewNotes: undefined, resumeId: undefined } : c)))
       // Hook config (.orquesta.json) lives per folder — enrol the new one too.
       if (cell.hostedProjectId && hostedToken && socket) {
         const project = hostedProjects?.find((p) => p.id === cell.hostedProjectId)
@@ -2567,7 +2679,7 @@ function AgentGridInner({
           : (res.error || 'Could not remove the worktree') }))
         return
       }
-      setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cwd: wt.root, worktree: undefined, reviewNotes: undefined } : c)))
+      setCells((prev) => prev.map((c) => (c.id === id ? { ...c, cwd: wt.root, worktree: undefined, reviewNotes: undefined, resumeId: undefined } : c)))
     } catch (e) {
       setWtError((p) => ({ ...p, [id]: e instanceof Error ? e.message : String(e) }))
     } finally {
@@ -3141,6 +3253,7 @@ function AgentGridInner({
       hostedProjectId={cell.hostedProjectId}
       cwd={cell.cwd}
       resumeId={cell.resumeId}
+      onResumeIdChange={(rid) => setCellResumeId(cell.id, rid)}
       daemonRunning={!!(cell.hostedProjectId && daemonStatus[cell.hostedProjectId]?.running)}
       queueState={queue[cell.id]?.state}
       worktree={cell.worktree}
@@ -3291,6 +3404,14 @@ function AgentGridInner({
             </button>
           </div>
         )}
+
+        {/* Saved sessions — named snapshots of every open pane, restorable later. */}
+        <SnapshotMenu
+          openPanes={cells.length}
+          onSave={saveSession}
+          onRestore={restoreSession}
+          onOpenChange={(o) => { if (o) { setViewMenuOpen(false); setAddMenuOpen(false) } }}
+        />
 
         {/* View menu — the three layout modes (Overlay / Lighting / Arrange) in one place. */}
         <div className="relative">

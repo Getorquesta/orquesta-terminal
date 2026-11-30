@@ -209,6 +209,49 @@ fn yolo_flag(cli: &str) -> Option<&'static str> {
     }
 }
 
+/// Does Claude Code already hold a transcript for conversation `id`?
+///
+/// Claude writes one `<id>.jsonl` per conversation under
+/// `~/.claude/projects/<encoded cwd>/`. Every project folder is checked rather
+/// than re-deriving the cwd encoding, which differs between CLI versions and
+/// platforms; ids are uuids, so a hit in another folder is the same conversation.
+fn claude_session_exists(id: &str) -> bool {
+    if !is_uuid(id) {
+        // Not a uuid: never let it become part of a path.
+        return false;
+    }
+    let Some(home) = dirs::home_dir() else { return false };
+    let projects = home.join(".claude").join("projects");
+    let Ok(entries) = std::fs::read_dir(&projects) else { return false };
+    let file = format!("{id}.jsonl");
+    entries
+        .flatten()
+        .any(|e| e.path().join(&file).is_file())
+}
+
+fn is_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
+}
+
+/// The args that pin a claude pane to conversation `id`.
+///
+/// The app assigns every claude pane its conversation id up front. Until the
+/// first message is sent Claude has written nothing for it, and `--resume` on
+/// an id with no transcript fails ("No conversation found") — so a pane that
+/// was opened and never used starts that same id fresh with `--session-id`
+/// instead. Once the transcript exists, the pane resumes it.
+fn claude_session_args(id: &str, exists: bool) -> Vec<String> {
+    if exists {
+        vec!["--resume".into(), id.into()]
+    } else if is_uuid(id) {
+        vec!["--session-id".into(), id.into()]
+    } else {
+        // An imported id that is not a uuid and has no transcript: nothing to
+        // resume and not valid for --session-id. Start a fresh conversation.
+        Vec::new()
+    }
+}
+
 /// Resolve CLI command + args from a cliType string.
 ///
 /// `skip_permissions` toggles the CLI's documented "skip all prompts" flag (see
@@ -272,9 +315,16 @@ fn resolve_command(
     match cli_type {
         "claude" => {
             let mut args = base;
-            if let Some(rid) = resume_id {
-                args.push("--resume".into());
-                args.push(rid.into());
+            // A user who put their own --continue/--resume/--session-id in the
+            // Extra arguments picked the conversation themselves; claude rejects
+            // two of them together.
+            let user_picked = args.iter().any(|a| {
+                matches!(a.as_str(), "-c" | "--continue" | "-r" | "--resume" | "--session-id")
+                    || a.starts_with("--resume=")
+                    || a.starts_with("--session-id=")
+            });
+            if let (Some(rid), false) = (resume_id, user_picked) {
+                args.extend(claude_session_args(rid, claude_session_exists(rid)));
             }
             let cmd = resolve_bin("claude").unwrap_or_else(|| "claude".into());
             (cmd, args, env_extras)
@@ -585,4 +635,27 @@ pub fn kill_session(session_id: &str, state: &AppState) -> Result<(), String> {
     // Dropping the PtySession closes the writer → PTY master → process gets SIGHUP
     sessions.remove(session_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod claude_session_tests {
+    use super::*;
+
+    const ID: &str = "3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c";
+
+    #[test]
+    fn resumes_an_existing_transcript() {
+        assert_eq!(claude_session_args(ID, true), vec!["--resume", ID]);
+    }
+
+    #[test]
+    fn pins_a_fresh_conversation_to_the_same_id() {
+        assert_eq!(claude_session_args(ID, false), vec!["--session-id", ID]);
+    }
+
+    #[test]
+    fn drops_a_non_uuid_id_with_no_transcript() {
+        assert!(claude_session_args("../../etc/passwd", false).is_empty());
+        assert!(!claude_session_exists("../../etc/passwd"));
+    }
 }
