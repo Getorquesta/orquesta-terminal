@@ -98,6 +98,7 @@ pub fn run() {
             // Daemon
             ipc::daemon_preflight,
             ipc::daemon_start,
+            ipc::daemon_adopt,
             ipc::daemon_stop,
             ipc::daemon_status_request,
             // External sessions

@@ -542,6 +542,32 @@ pub async fn daemon_start(
     .await
 }
 
+/// Move a pane's session to the microVM or another machine (adoption draft).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_adopt(
+    api_url: Option<String>,
+    cli_token: String,
+    cwd: String,
+    target: String,
+    name: Option<String>,
+    summary: Option<String>,
+    cli: Option<String>,
+    session_id: Option<String>,
+) -> Result<Value, String> {
+    crate::daemon::adopt_session(
+        &api_url.unwrap_or_default(),
+        &cli_token,
+        &cwd,
+        &target,
+        name.as_deref(),
+        summary.as_deref(),
+        cli.as_deref(),
+        session_id.as_deref(),
+    )
+    .await
+}
+
 #[tauri::command]
 pub fn daemon_stop(
     project_id: String,

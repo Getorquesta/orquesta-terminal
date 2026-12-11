@@ -71,6 +71,7 @@ import { playAlert } from '@/lib/alertSound'
 import { AgentToastStack, StatusMarker, type AgentToast } from './AgentQueue'
 import { useTerminalSearch } from './TerminalSearchBar'
 import { openExternal } from '@/lib/open-external'
+import { buildAdoptCall, defaultAdoptName, type AgentWhere } from '@/lib/adoptTarget'
 import { useKeyLabels } from '@/lib/platform'
 import { gitWorktreeCreate, gitWorktreeRemove, type PaneWorktree, type ReviewNote } from '@/lib/git'
 import { PaneProjectChip, useGitInfo } from './PaneProject'
@@ -1908,11 +1909,33 @@ function FolderPicker({
  * dispatch would double-run) and confirms before spawning the local daemon. If a
  * local daemon is already running for the project, offers to stop it instead.
  */
+type DaemonModalState = {
+  projectId: string
+  projectName?: string
+  cwd?: string
+  loading: boolean
+  online: { id: string; name: string; lastSeen: string | null }[]
+  localRunning: boolean
+  error?: string
+  // Where the agent should live: this machine (daemon), or moved off it by
+  // adoption (Orquesta microVM / another machine's project agent).
+  where: AgentWhere
+  hostProjectId?: string
+  name: string
+  summary: string
+  cliType: string
+  resumeId?: string
+  adoptError?: string
+  adoptResult?: { approveUrl: string; expiresAt?: string; notes: string[] }
+}
+
 function DaemonTakeoverModal({
-  modal, busy, onConfirm, onStop, onClose,
+  modal, busy, hostProjects, onChange, onConfirm, onStop, onClose,
 }: {
-  modal: { projectId: string; projectName?: string; cwd?: string; loading: boolean; online: { id: string; name: string; lastSeen: string | null }[]; localRunning: boolean; error?: string }
+  modal: DaemonModalState
   busy: boolean
+  hostProjects: { id: string; name: string }[]
+  onChange: (patch: Partial<DaemonModalState>) => void
   onConfirm: () => void
   onStop: () => void
   onClose: () => void
@@ -1932,6 +1955,90 @@ function DaemonTakeoverModal({
           <button onClick={onClose} className="text-zinc-500 hover:text-zinc-300"><X className="h-4 w-4" /></button>
         </div>
         <div className="space-y-3 px-4 py-4 text-xs text-zinc-300">
+          {!modal.localRunning && !modal.adoptResult && (
+            <div className="grid grid-cols-3 gap-1 rounded-md border border-zinc-800 bg-zinc-950/60 p-1">
+              {([
+                ['here', 'This machine'],
+                ['microvm', 'Orquesta microVM'],
+                ['host', 'Another machine'],
+              ] as [AgentWhere, string][]).map(([w, l]) => (
+                <button
+                  key={w}
+                  onClick={() => onChange({ where: w, adoptError: undefined })}
+                  disabled={busy}
+                  className={
+                    'rounded px-2 py-1.5 text-xs font-medium transition-colors ' +
+                    (modal.where === w ? 'bg-emerald-500/15 text-emerald-300' : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200')
+                  }
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+          )}
+          {modal.adoptResult ? (
+            <div className="space-y-2">
+              <div className="rounded border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-emerald-300/90">
+                Draft created. A person with admin rights approves it in the dashboard; then the agent starts {modal.where === 'microvm' ? 'on the Orquesta microVM' : 'on the other machine'} with this session&apos;s code, env files and context.
+              </div>
+              {modal.adoptResult.notes.length > 0 && (
+                <ul className="ml-1 list-inside list-disc space-y-0.5 text-zinc-400">
+                  {modal.adoptResult.notes.map((n, i) => <li key={i}>{n}</li>)}
+                </ul>
+              )}
+              <p className="break-all font-mono text-[11px] text-cyan-300">{modal.adoptResult.approveUrl}</p>
+              {modal.adoptResult.expiresAt && (
+                <p className="text-zinc-500">Expires {new Date(modal.adoptResult.expiresAt).toLocaleString()}</p>
+              )}
+            </div>
+          ) : modal.where !== 'here' && !modal.localRunning ? (
+            <div className="space-y-2.5">
+              <p>
+                Moves this session to {modal.where === 'microvm' ? 'an Orquesta microVM' : 'the agent of another project/machine'}: pushes a snapshot branch, carries the env files encrypted and the conversation, and creates a draft. Nothing runs until someone approves it in the dashboard.
+              </p>
+              <p className="text-zinc-500">From: <span className="font-mono">{modal.cwd || '(no folder)'}</span></p>
+              {modal.where === 'host' && (
+                <label className="block space-y-1">
+                  <span className="text-zinc-400">Machine (its project agent receives it)</span>
+                  <select
+                    value={modal.hostProjectId || ''}
+                    onChange={(e) => onChange({ hostProjectId: e.target.value || undefined })}
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100"
+                  >
+                    <option value="">Choose a project…</option>
+                    {hostProjects.filter((p) => p.id !== modal.projectId).map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label className="block space-y-1">
+                <span className="text-zinc-400">Agent name</span>
+                <input
+                  value={modal.name}
+                  onChange={(e) => onChange({ name: e.target.value })}
+                  maxLength={80}
+                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-zinc-400">
+                  What it should keep doing{modal.where === 'microvm' ? ' (required — the microVM has no memory of this session otherwise)' : ' (optional)'}
+                </span>
+                <textarea
+                  value={modal.summary}
+                  onChange={(e) => onChange({ summary: e.target.value })}
+                  rows={4}
+                  maxLength={8000}
+                  placeholder="Goal, state of the work, next steps, anything it must not do…"
+                  className="w-full resize-y rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100"
+                />
+              </label>
+              {modal.adoptError && (
+                <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-red-200">{modal.adoptError}</div>
+              )}
+            </div>
+          ) : (<>
           <p>
             This spawns <span className="font-mono text-zinc-100">orquesta-agent --daemon</span> on this machine for{' '}
             <span className="font-mono text-cyan-300">{label}</span>. It will receive prompts dispatched from the dashboard and run them here.
@@ -1964,12 +2071,21 @@ function DaemonTakeoverModal({
               No other agent is online for this project — safe to take over.
             </div>
           )}
+          </>)}
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
           <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>Cancel</Button>
           {modal.localRunning ? (
             <Button size="sm" variant="danger" onClick={onStop} disabled={busy}>
               {busy ? 'Stopping…' : 'Stop agent'}
+            </Button>
+          ) : modal.adoptResult ? (
+            <Button size="sm" onClick={() => openExternal(modal.adoptResult!.approveUrl)}>
+              Open approval page
+            </Button>
+          ) : modal.where !== 'here' ? (
+            <Button size="sm" onClick={onConfirm} disabled={busy}>
+              {busy ? 'Preparing…' : 'Create draft'}
             </Button>
           ) : (
             <Button size="sm" onClick={onConfirm} disabled={busy || modal.loading}>
@@ -2185,18 +2301,7 @@ function AgentGridInner({
   // agent), keyed by projectId. Populated from daemon:status broadcasts.
   const [daemonStatus, setDaemonStatus] = useState<Record<string, { running: boolean; pid?: number }>>({})
   // The pre-flight confirmation modal (populated by daemon:preflight-result).
-  const [daemonModal, setDaemonModal] = useState<
-    | null
-    | {
-        projectId: string
-        projectName?: string
-        cwd?: string
-        loading: boolean
-        online: { id: string; name: string; lastSeen: string | null }[]
-        localRunning: boolean
-        error?: string
-      }
-  >(null)
+  const [daemonModal, setDaemonModal] = useState<DaemonModalState | null>(null)
   const [daemonBusy, setDaemonBusy] = useState(false)
   const [daemonMsg, setDaemonMsg] = useState<{ ok: boolean; message: string } | null>(null)
 
@@ -2245,13 +2350,33 @@ function AgentGridInner({
     socket.on('daemon:status', onStatus)
     socket.on('daemon:status-all', onStatusAll)
     socket.on('daemon:preflight-result', onPreflight)
+    const onAdopt = (r: any = {}) => {
+      setDaemonBusy(false)
+      setDaemonModal((m) => {
+        if (!m || (r.projectId && m.projectId !== r.projectId)) return m
+        if (r.ok && typeof r.approveUrl === 'string') {
+          return {
+            ...m,
+            adoptError: undefined,
+            adoptResult: {
+              approveUrl: r.approveUrl,
+              expiresAt: typeof r.expiresAt === 'string' ? r.expiresAt : undefined,
+              notes: Array.isArray(r.notes) ? r.notes.filter((n: unknown) => typeof n === 'string') : [],
+            },
+          }
+        }
+        return { ...m, adoptError: r.error || r.message || 'Could not create the adoption draft.' }
+      })
+    }
     socket.on('daemon:result', onResult)
+    socket.on('daemon:adopt-result', onAdopt)
     socket.emit('daemon:status-request', {})
     return () => {
       socket.off('daemon:status', onStatus)
       socket.off('daemon:status-all', onStatusAll)
       socket.off('daemon:preflight-result', onPreflight)
       socket.off('daemon:result', onResult)
+      socket.off('daemon:adopt-result', onAdopt)
     }
   }, [socket])
 
@@ -2274,12 +2399,35 @@ function AgentGridInner({
       loading: true,
       online: [],
       localRunning: !!daemonStatus[cell.hostedProjectId]?.running,
+      where: 'here',
+      name: defaultAdoptName(cell.cwd),
+      summary: '',
+      cliType: cell.cliType || 'shell',
+      resumeId: cell.resumeId,
     })
     socket.emit('daemon:preflight', { apiUrl: hostedApiUrl, cliToken: hostedToken, projectId: cell.hostedProjectId })
   }, [socket, hostedToken, hostedApiUrl, hostedProjects, daemonStatus])
 
   const confirmDaemonStart = useCallback(() => {
     if (!daemonModal || !socket || !hostedToken) return
+    if (daemonModal.where !== 'here') {
+      const built = buildAdoptCall(
+        { where: daemonModal.where, hostProjectId: daemonModal.hostProjectId, name: daemonModal.name, summary: daemonModal.summary },
+        { cwd: daemonModal.cwd, cliType: daemonModal.cliType, resumeId: daemonModal.resumeId },
+      )
+      if (!built.ok) {
+        setDaemonModal({ ...daemonModal, adoptError: built.error })
+        return
+      }
+      setDaemonBusy(true)
+      setDaemonModal({ ...daemonModal, adoptError: undefined })
+      socket.emit('daemon:adopt', {
+        projectId: daemonModal.projectId,
+        apiUrl: hostedApiUrl, cliToken: hostedToken,
+        ...built.call,
+      })
+      return
+    }
     setDaemonBusy(true)
     socket.emit('daemon:start', {
       apiUrl: hostedApiUrl, cliToken: hostedToken,
@@ -3554,6 +3702,8 @@ function AgentGridInner({
         <DaemonTakeoverModal
           modal={daemonModal}
           busy={daemonBusy}
+          hostProjects={hostedProjects || []}
+          onChange={(patch) => setDaemonModal((m) => (m ? { ...m, ...patch } : m))}
           onConfirm={confirmDaemonStart}
           onStop={() => stopDaemon(daemonModal.projectId)}
           onClose={() => setDaemonModal(null)}

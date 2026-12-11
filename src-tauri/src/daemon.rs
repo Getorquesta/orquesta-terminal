@@ -444,3 +444,154 @@ pub fn daemon_status(project_id: Option<&str>, state: &Arc<AppState>) -> Value {
         json!({ "daemons": all })
     }
 }
+
+/// The CLIs `orquesta-agent adopt --cli` knows; anything else is `other`.
+const ADOPT_CLIS: &[&str] = &["claude", "codex", "gemini", "kimi", "cursor", "kiro", "orquesta", "other"];
+
+/// `--on` values adopt accepts: `microvm` or `host:<project slug or id>`.
+/// `here` is not offered: on this machine the takeover above is the path.
+fn adopt_target_ok(target: &str) -> bool {
+    if target == "microvm" {
+        return true;
+    }
+    match target.strip_prefix("host:") {
+        Some(h) => h.len() <= 128 && h.starts_with(|c: char| c.is_ascii_alphanumeric()) && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        None => false,
+    }
+}
+
+/// Move a pane's session to the Orquesta microVM or to another machine of the
+/// org: runs `orquesta-agent adopt` in the pane's folder, which pushes a code
+/// snapshot and files an adoption draft that a person approves in the
+/// dashboard. Nothing is created until then, so this never starts anything.
+///
+/// The CLI token goes in the environment, never argv (it would show in `ps`);
+/// the handoff summary goes on stdin.
+#[allow(clippy::too_many_arguments)]
+pub async fn adopt_session(
+    api_url: &str,
+    cli_token: &str,
+    cwd: &str,
+    target: &str,
+    name: Option<&str>,
+    summary: Option<&str>,
+    cli: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    if cli_token.is_empty() {
+        return Err("not signed in".into());
+    }
+    if !adopt_target_ok(target) {
+        return Err("target must be microvm or host:<project>".into());
+    }
+    if cwd.is_empty() || !std::path::Path::new(cwd).is_dir() {
+        return Err("this pane has no working folder to move".into());
+    }
+    let summary = summary.map(str::trim).filter(|s| !s.is_empty());
+    if target == "microvm" && summary.is_none() {
+        return Err("the microVM continues from a handoff summary: write a few lines about where the work is".into());
+    }
+    let bin = resolve_orquesta_agent_bin().ok_or("orquesta-agent not found in PATH")?;
+    let cli = cli
+        .filter(|c| ADOPT_CLIS.contains(c))
+        .unwrap_or("other");
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("adopt").arg("--on").arg(target).arg("--cli").arg(cli).arg("--json");
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--name").arg(n);
+    }
+    if summary.is_some() {
+        cmd.arg("--summary-file").arg("-");
+    }
+    if cli == "claude" {
+        if let Some(s) = session_id.filter(|s| s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+            cmd.arg("--session").arg(s);
+        }
+    }
+    if !api_url.is_empty() {
+        cmd.env("ORQUESTA_API_URL", api_url);
+    }
+    // adopt reads $ORQUESTA_TOKEN before any .orquesta.json, so the signed-in
+    // account files it even in a folder bound to another project's token.
+    cmd.env("ORQUESTA_TOKEN", cli_token)
+        .env_remove("ORQUESTA_AGENT_TOKEN")
+        .env_remove("ORQUESTA_API_KEY")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to run orquesta-agent adopt: {e}"))?;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        if let Some(s) = summary {
+            stdin.write_all(s.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        drop(stdin);
+    }
+    // Pushing the snapshot is a git push: give a slow link room, not forever.
+    let out = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait_with_output())
+        .await
+        .map_err(|_| "orquesta-agent adopt took more than 10 minutes".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("orquesta-agent adopt failed")
+            .trim()
+            .trim_start_matches("orquesta-agent adopt: ")
+            .to_string();
+        return Err(last);
+    }
+    let parsed = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .ok_or("orquesta-agent adopt gave no result (needs orquesta-agent 0.2.311 or newer)")?;
+    let approve_url = parsed["approveUrl"].as_str().unwrap_or_default().to_string();
+    if approve_url.is_empty() {
+        return Err("orquesta-agent adopt gave no approve link".into());
+    }
+    // The notes adopt printed (env files left out, transcript too large…) are
+    // worth showing next to the link.
+    let notes: Vec<String> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('[') && !l.starts_with("Pushing a snapshot"))
+        .take(6)
+        .map(String::from)
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "id": parsed["id"],
+        "approveUrl": approve_url,
+        "expiresAt": parsed["expiresAt"],
+        "target": target,
+        "notes": notes,
+    }))
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::adopt_target_ok;
+
+    #[test]
+    fn targets() {
+        assert!(adopt_target_ok("microvm"));
+        assert!(adopt_target_ok("host:notlogin"));
+        assert!(adopt_target_ok("host:5a96a667-3d99-4f2a-b483-dd1216a42b26"));
+        assert!(!adopt_target_ok("here"));
+        assert!(!adopt_target_ok("host:"));
+        assert!(!adopt_target_ok("host:a b"));
+        assert!(!adopt_target_ok("host:--json"));
+        assert!(!adopt_target_ok("--on"));
+    }
+}

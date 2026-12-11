@@ -40,6 +40,7 @@ const INVOKE_EVENTS = new Set([
   'terminal:cursor',
   'daemon:preflight',
   'daemon:start',
+  'daemon:adopt',
   'daemon:stop',
   'daemon:status-request',
   'sessions:external-list',
@@ -74,6 +75,7 @@ const INVOKE_EVENTS = new Set([
 const ACK_RESULT_EVENT: Record<string, string> = {
   'daemon:preflight': 'daemon:preflight-result',
   'daemon:start': 'daemon:result',
+  'daemon:adopt': 'daemon:adopt-result',
   'daemon:stop': 'daemon:result',
   'daemon:status-request': 'daemon:status-all',
   'rd:join': 'rd:join-result',
