@@ -2156,19 +2156,23 @@ interface ExternalSession {
   lastActivity: number
   size: number
   isActive: boolean
+  /** Written by `claude -p` or the Agent SDK, not typed in a terminal. */
+  isAutomated?: boolean
 }
 
 /**
  * A machine that's been running Claude for a while has hundreds of transcripts
- * on disk (357 here, 99 of them throwaway `/tmp` runs). Showing all of them
- * makes the panel useless, so default to the last week and let search reach the
- * rest.
+ * on disk, many of them automated runs. Default to the interactive sessions of
+ * the last day and let search (or "All") reach the rest.
  */
-const EXTERNAL_RECENT_MS = 7 * 24 * 60 * 60 * 1000
+const EXTERNAL_RECENT_MS = 24 * 60 * 60 * 1000
 /** Rows rendered at once; the tail is reachable by narrowing the search. */
 const EXTERNAL_MAX_VISIBLE = 40
-/** Above this, "Import all" asks again — each one opens a terminal pane. */
-const EXTERNAL_CONFIRM_OVER = 6
+/**
+ * Most panes one bulk import opens. Each is a live claude process, and the grid
+ * autosaves them, so an oversized import comes back on every launch.
+ */
+const EXTERNAL_IMPORT_MAX = 6
 
 function ExternalSessionsButton({ socket, onImport }: {
   socket: ReturnType<typeof useTauri>['socket']
@@ -2179,7 +2183,6 @@ function ExternalSessionsButton({ socket, onImport }: {
   const [loading, setLoading] = useState(false)
   const [query, setQuery] = useState('')
   const [showAll, setShowAll] = useState(false)
-  const [confirmAll, setConfirmAll] = useState(false)
   const [attached, setAttached] = useState<string | null>(null)
   const [transcript, setTranscript] = useState<Array<{ role?: string; type?: string; content?: string }>>([])
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -2261,25 +2264,20 @@ function ExternalSessionsButton({ socket, onImport }: {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     const cutoff = Date.now() - EXTERNAL_RECENT_MS
-    // Searching reaches the whole history; otherwise it's the recent window
-    // plus anything still running.
-    const recentEnough = (s: ExternalSession) =>
-      showAll || !!q || s.isActive || s.lastActivity >= cutoff
-    return sessions.filter(s => recentEnough(s) && (!q || s.cwd.toLowerCase().includes(q)))
+    // Searching reaches the whole history; otherwise it's what someone was
+    // working on in the recent window.
+    const listed = (s: ExternalSession) =>
+      showAll || !!q || (!s.isAutomated && s.lastActivity >= cutoff)
+    return sessions.filter(s => listed(s) && (!q || s.cwd.toLowerCase().includes(q)))
   }, [sessions, query, showAll])
   const visible = filtered.slice(0, EXTERNAL_MAX_VISIBLE)
 
-  // A stale "import 37 panes?" prompt shouldn't survive a changed selection.
-  useEffect(() => { setConfirmAll(false) }, [query, showAll, sessions])
+  // `filtered` is newest first, so this is the most recently active ones.
+  const importable = filtered.slice(0, EXTERNAL_IMPORT_MAX)
 
-  const importAll = () => {
-    if (!filtered.length) return
-    if (filtered.length > EXTERNAL_CONFIRM_OVER && !confirmAll) {
-      setConfirmAll(true)
-      return
-    }
-    onImport?.(filtered.map(toSpec))
-    setConfirmAll(false)
+  const importLatest = () => {
+    if (!importable.length) return
+    onImport?.(importable.map(toSpec))
     setOpen(false)
   }
 
@@ -2316,14 +2314,14 @@ function ExternalSessionsButton({ socket, onImport }: {
               <div className="flex items-center gap-2">
                 {!attached && filtered.length > 0 && (
                   <button
-                    onClick={importAll}
-                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${confirmAll ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30' : 'bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25'}`}
-                    title={confirmAll
-                      ? `Opens ${filtered.length} terminal panes — click again to confirm`
+                    onClick={importLatest}
+                    className="flex items-center gap-1 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300 hover:bg-cyan-500/25"
+                    title={filtered.length > importable.length
+                      ? `Open the ${importable.length} most recently active sessions as live terminal panes`
                       : 'Open every listed session as a live terminal pane'}
                   >
                     <Plus className="h-2.5 w-2.5" />
-                    {confirmAll ? `Open ${filtered.length} panes?` : `Import all (${filtered.length})`}
+                    {filtered.length > importable.length ? `Import latest ${importable.length}` : `Import all (${filtered.length})`}
                   </button>
                 )}
                 <button onClick={fetchSessions} className="text-[10px] text-zinc-500 hover:text-white">
@@ -2344,7 +2342,7 @@ function ExternalSessionsButton({ socket, onImport }: {
                   <button
                     onClick={() => setShowAll(v => !v)}
                     className="whitespace-nowrap text-[10px] text-zinc-500 hover:text-white"
-                    title={showAll ? 'Show only the last 7 days' : `Show all ${sessions.length} sessions on disk`}
+                    title={showAll ? 'Show only your sessions from the last 24 hours' : `Show all ${sessions.length} sessions on disk`}
                   >
                     {showAll ? 'Recent only' : `All (${sessions.length})`}
                   </button>
@@ -2372,7 +2370,7 @@ function ExternalSessionsButton({ socket, onImport }: {
                     <p className="mt-1 text-[10px] text-zinc-700">
                       {query
                         ? `No session folder contains “${query}”.`
-                        : `No session in the last 7 days — ${sessions.length} older ones on disk.`}
+                        : `No session of yours in the last 24 hours — ${sessions.length} on disk under “All”.`}
                     </p>
                   </div>
                 ) : (

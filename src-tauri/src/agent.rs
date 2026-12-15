@@ -71,6 +71,7 @@ pub async fn list_external_sessions() -> Result<Value, String> {
                 "lastActivity": modified,
                 "size": size,
                 "isActive": is_active,
+                "isAutomated": is_automated_transcript(&file_path).await,
             }));
         }
     }
@@ -83,6 +84,29 @@ pub async fn list_external_sessions() -> Result<Value, String> {
     });
 
     Ok(json!({ "sessions": sessions }))
+}
+
+/// How much of a transcript to read when looking for its entrypoint.
+const ENTRYPOINT_SCAN_BYTES: u64 = 64 * 1024;
+
+/// True when the transcript comes from `claude -p` or the Agent SDK (a script or
+/// a scheduled job) rather than from someone typing in a terminal.
+async fn is_automated_transcript(path: &std::path::Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    let Ok(file) = tokio::fs::File::open(path).await else { return false };
+    let mut head = Vec::new();
+    if file.take(ENTRYPOINT_SCAN_BYTES).read_to_end(&mut head).await.is_err() {
+        return false;
+    }
+    has_sdk_entrypoint(&String::from_utf8_lossy(&head))
+}
+
+/// The first entry that names an `entrypoint` decides; unknown means interactive.
+fn has_sdk_entrypoint(head: &str) -> bool {
+    head.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|entry| entry["entrypoint"].as_str().map(|e| e.starts_with("sdk")))
+        .unwrap_or(false)
 }
 
 /// Decode Claude's directory encoding scheme.
@@ -255,5 +279,20 @@ pub fn detach_external_session(session_id: &str, state: &Arc<AppState>) {
     let mut tailers = state.file_tailers.lock().unwrap();
     if let Some(tailer) = tailers.remove(session_id) {
         let _ = tailer.abort.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_sdk_entrypoint;
+
+    #[test]
+    fn tells_automated_runs_from_interactive_ones() {
+        let sdk = "{\"type\":\"summary\"}\n{\"type\":\"user\",\"entrypoint\":\"sdk-cli\"}\n";
+        let cli = "{\"type\":\"user\",\"entrypoint\":\"cli\"}\n{\"entrypoint\":\"sdk-cli\"}\n";
+        assert!(has_sdk_entrypoint(sdk));
+        assert!(!has_sdk_entrypoint(cli));
+        // Older transcripts have no entrypoint; a cut-off last line is skipped.
+        assert!(!has_sdk_entrypoint("{\"type\":\"user\"}\n{\"entrypoint\":\"sdk"));
     }
 }

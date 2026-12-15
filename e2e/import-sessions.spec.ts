@@ -79,18 +79,29 @@ test('showing everything still caps what it renders', async ({ page }) => {
   await expect(page.locator('text=/\\+\\d+ more/')).toBeVisible()
 })
 
-test('"Import all" asks before opening a pane per session', async ({ page }) => {
+test('a bulk import opens only the latest few, never the whole list', async ({ page }) => {
   await openPanel(page)
-  await page.getByPlaceholder('Search by folder…').fill('old-25')   // old-25 + old-250…259
+  await page.locator(`text=All (${OLD + RECENT})`).click()
+  await page.locator('button', { hasText: 'Import latest 6' }).click()
 
-  const importAll = page.locator('button', { hasText: /Import all \(\d+\)/ })
-  await expect(importAll).toBeVisible()
-  await importAll.click()
+  await expect.poll(() => sessionStarts(page), { timeout: 10_000 }).toBe(6)
+  await page.waitForTimeout(500)
+  expect(await sessionStarts(page)).toBe(6)
+})
 
-  // First click only arms it: nothing opened, panel still up.
-  await expect(page.locator('button', { hasText: /Open \d+ panes\?/ })).toBeVisible()
-  await expect(page.getByTestId('external-session').first()).toBeVisible()
-  expect(await sessionStarts(page)).toBe(0)
+test('automated runs stay out of the default list', async ({ page }) => {
+  await page.evaluate(() => {
+    const row = (id: string, isAutomated: boolean) => ({
+      id, cwd: `/home/tester/${id}`, file: `/tmp/${id}.jsonl`,
+      lastActivity: Date.now(), size: 2048, isActive: true, isAutomated,
+    })
+    ;(window as unknown as { __tauriSet: (c: string, v: unknown) => void })
+      .__tauriSet('sessions_external_list', { sessions: [row('cron-job', true), row('mine', false)] })
+  })
+  await openPanel(page)
+  const rows = page.getByTestId('external-session')
+  await expect(rows).toHaveCount(1)
+  await expect(rows.first()).toContainText('/home/tester/mine')
 })
 
 test('a handful of sessions still imports on one click', async ({ page }) => {
