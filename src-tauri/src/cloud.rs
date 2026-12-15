@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message};
 
-use crate::state::{Alive, AppState, CloudConn};
+use crate::state::{Alive, AppState, CloudConn, SharedTerminalInfo};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -249,7 +249,7 @@ pub async fn connect_socket(
 /// Dispatch an incoming Socket.io event payload (the part after the `42` prefix).
 async fn handle_socketio_event(
     payload: &str,
-    _project_id: &str,
+    project_id: &str,
     tx: &mpsc::Sender<Message>,
     state: &Arc<AppState>,
 ) {
@@ -263,6 +263,16 @@ async fn handle_socketio_event(
         None => return,
     };
     let data = arr.get(1).cloned().unwrap_or(Value::Null);
+
+    // Every event below is about one shared terminal, and this connection only
+    // speaks for its own project: ignore sessions shared with another one.
+    {
+        let shared = state.shared_terminals.lock().unwrap();
+        let session_id = data["sessionId"].as_str().unwrap_or("");
+        if !shared_with_project(&shared, session_id, project_id) {
+            return;
+        }
+    }
 
     match event.as_str() {
         "session:input" => {
@@ -379,6 +389,15 @@ async fn handle_socketio_event(
 
         _ => {} // unknown event, ignore
     }
+}
+
+/// Whether `session_id` is currently shared, and shared with `project_id`.
+fn shared_with_project(
+    shared: &HashMap<String, SharedTerminalInfo>,
+    session_id: &str,
+    project_id: &str,
+) -> bool {
+    shared.get(session_id).is_some_and(|i| i.project_id == project_id)
 }
 
 /// Pull a viewer's id/name out of an event payload.
@@ -1538,5 +1557,30 @@ mod tests {
         );
         // Anything unparseable is passed through rather than swallowed.
         assert_eq!(connect_error_message("44garbage"), "44garbage");
+    }
+
+    /// A terminal shared with `project_id`.
+    fn shared(project_id: &str) -> SharedTerminalInfo {
+        SharedTerminalInfo {
+            session_id: "sess-1".into(),
+            project_id: project_id.into(),
+            channel: agent_channel(project_id),
+            api_url: "http://localhost:3000".into(),
+            cli_token: "oclt_x".into(),
+            cli_type: "shell".into(),
+            cwd: None,
+            label: None,
+            allow_control: true,
+            buffer: String::new(),
+        }
+    }
+
+    #[test]
+    fn events_only_reach_sessions_shared_with_their_project() {
+        let map = HashMap::from([("sess-1".to_string(), shared("proj-a"))]);
+        assert!(shared_with_project(&map, "sess-1", "proj-a"));
+        assert!(!shared_with_project(&map, "sess-1", "proj-b"));
+        assert!(!shared_with_project(&map, "sess-2", "proj-a"));
+        assert!(!shared_with_project(&map, "", "proj-a"));
     }
 }
