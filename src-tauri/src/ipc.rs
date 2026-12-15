@@ -846,7 +846,8 @@ pub async fn rd_join(
         *viewer = Some(crate::state::RdViewer {
             project_id: project_id.clone(),
             conn_key: conn_key.clone(),
-            chunks: Vec::new(),
+            frame: String::new(),
+            oversized: false,
         });
     }
 

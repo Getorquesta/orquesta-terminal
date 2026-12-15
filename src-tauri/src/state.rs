@@ -96,8 +96,10 @@ pub struct RemoteSession {
 pub struct RdViewer {
     pub project_id: String,
     pub conn_key: String,
-    /// Chunks of the frame currently arriving, in order, until `last`.
-    pub chunks: Vec<String>,
+    /// The frame currently arriving: its chunks so far, in order, until `last`.
+    pub frame: String,
+    /// The frame arriving outgrew the limit; skip the rest of it.
+    pub oversized: bool,
 }
 
 // ── External JSONL tailers ────────────────────────────────────────────────────

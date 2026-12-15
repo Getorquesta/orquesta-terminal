@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message};
 
-use crate::state::{Alive, AppState, CloudConn, SharedTerminalInfo};
+use crate::state::{Alive, AppState, CloudConn, RdViewer, SharedTerminalInfo};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -724,6 +724,26 @@ pub fn maybe_broadcast_cursor(
     });
 }
 
+// ── Scrollback ────────────────────────────────────────────────────────────────
+
+/// How much of a shared terminal's output is kept for viewers who join late.
+const MAX_SCROLLBACK_BYTES: usize = 200_000;
+
+/// Drop the oldest output so `buffer` holds at most `max` bytes.
+///
+/// The cut moves forward to the next character boundary: `String::drain` panics
+/// inside a multi-byte character, and a panic ends the app in release builds.
+fn trim_scrollback(buffer: &mut String, max: usize) {
+    if buffer.len() <= max {
+        return;
+    }
+    let mut cut = buffer.len() - max;
+    while !buffer.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buffer.drain(..cut);
+}
+
 // ── maybe_broadcast_output ────────────────────────────────────────────────────
 
 /// Mirror PTY output to cloud if this session is being shared.
@@ -752,10 +772,7 @@ pub fn maybe_broadcast_output(session_id: &str, data: &str, state: &Arc<AppState
         let mut shared = state.shared_terminals.lock().unwrap();
         if let Some(info) = shared.get_mut(&sid) {
             info.buffer.push_str(data);
-            if info.buffer.len() > 200_000 {
-                let excess = info.buffer.len() - 200_000;
-                info.buffer.drain(..excess);
-            }
+            trim_scrollback(&mut info.buffer, MAX_SCROLLBACK_BYTES);
         }
     }
 
@@ -1072,7 +1089,7 @@ async fn handle_remote_event(payload: &str, state: &Arc<AppState>) {
         // Reassemble here rather than in the webview: the frontend would
         // otherwise pay one IPC crossing per chunk instead of one per frame.
         "rd:frame" => {
-            let chunk = data["chunk"].as_str().unwrap_or("").to_string();
+            let chunk = data["chunk"].as_str().unwrap_or("");
             let last = data["last"].as_bool().unwrap_or(false);
             let complete = {
                 let mut viewer = state.rd_viewer.lock().unwrap();
@@ -1080,10 +1097,7 @@ async fn handle_remote_event(payload: &str, state: &Arc<AppState>) {
                     // No viewer means the pane closed while frames were still
                     // in flight; dropping them is the correct answer.
                     None => None,
-                    Some(v) => {
-                        v.chunks.push(chunk);
-                        if last { Some(std::mem::take(&mut v.chunks).concat()) } else { None }
-                    }
+                    Some(v) => push_frame_chunk(v, chunk, last, MAX_FRAME_BYTES),
                 }
             };
             if let Some(png_base64) = complete {
@@ -1098,6 +1112,29 @@ async fn handle_remote_event(payload: &str, state: &Arc<AppState>) {
         }
         _ => {}
     }
+}
+
+/// Largest base64 screen frame we will reassemble. A 4K PNG is a few MB; this
+/// only stops a stream that never sends `last` from growing without end.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Add one `rd:frame` chunk; returns the whole frame once `last` arrives.
+///
+/// A frame that outgrows `max` is dropped entirely, up to and including its
+/// `last` chunk, so the next frame starts clean.
+fn push_frame_chunk(v: &mut RdViewer, chunk: &str, last: bool, max: usize) -> Option<String> {
+    if v.frame.len() + chunk.len() > max {
+        v.oversized = true;
+        v.frame = String::new();
+    }
+    if !v.oversized {
+        v.frame.push_str(chunk);
+    }
+    if !last {
+        return None;
+    }
+    let frame = std::mem::take(&mut v.frame);
+    if std::mem::take(&mut v.oversized) { None } else { Some(frame) }
 }
 
 /// Hand a socket.io ack back to whoever is waiting on it.
@@ -1582,5 +1619,39 @@ mod tests {
         assert!(!shared_with_project(&map, "sess-1", "proj-b"));
         assert!(!shared_with_project(&map, "sess-2", "proj-a"));
         assert!(!shared_with_project(&map, "", "proj-a"));
+    }
+
+    #[test]
+    fn scrollback_is_trimmed_between_characters() {
+        // Three bytes per character, so a 10-byte limit lands inside one.
+        let mut buf = "─".repeat(5);
+        trim_scrollback(&mut buf, 10);
+        assert_eq!(buf, "─".repeat(3));
+
+        let mut ascii = "abcdef".to_string();
+        trim_scrollback(&mut ascii, 4);
+        assert_eq!(ascii, "cdef");
+
+        let mut short = "─".to_string();
+        trim_scrollback(&mut short, 10);
+        assert_eq!(short, "─");
+    }
+
+    #[test]
+    fn a_frame_past_the_limit_is_dropped_and_the_next_one_is_whole() {
+        let mut v = RdViewer {
+            project_id: "proj-a".into(),
+            conn_key: "k".into(),
+            frame: String::new(),
+            oversized: false,
+        };
+        assert_eq!(push_frame_chunk(&mut v, "abc", false, 8), None);
+        assert_eq!(push_frame_chunk(&mut v, "def", true, 8).as_deref(), Some("abcdef"));
+
+        assert_eq!(push_frame_chunk(&mut v, "12345", false, 8), None);
+        assert_eq!(push_frame_chunk(&mut v, "67890", false, 8), None);
+        assert!(v.frame.is_empty());
+        assert_eq!(push_frame_chunk(&mut v, "tail", true, 8), None);
+        assert_eq!(push_frame_chunk(&mut v, "next", true, 8).as_deref(), Some("next"));
     }
 }
