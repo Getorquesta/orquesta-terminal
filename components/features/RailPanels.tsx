@@ -49,16 +49,17 @@ function humanSize(bytes: number): string {
 
 // ── Team chat ──────────────────────────────────────────────────────────────
 
-interface ChatAuthor { id?: string; full_name: string | null; email: string | null }
+interface ChatAuthor { id?: string | null; full_name: string | null; email: string | null }
 interface ChatMessage {
   id: string
-  author_id: string
+  /** Null when an agent or a Slack user wrote it. */
+  author_id: string | null
   content: string
   created_at: string
   author?: ChatAuthor
 }
 
-function displayName(a?: ChatAuthor, fallbackId?: string): string {
+function displayName(a?: ChatAuthor, fallbackId?: string | null): string {
   return a?.full_name || a?.email?.split('@')[0] || (fallbackId ? `user-${fallbackId.slice(0, 4)}` : 'Unknown')
 }
 
@@ -156,7 +157,7 @@ export function RailChat({ apiUrl, token, projectId }: { apiUrl: string; token: 
                 {!mine && (
                   <div
                     className="mb-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[8px] font-semibold text-white"
-                    style={{ backgroundColor: `hsl(${hue(m.author_id)} 45% 40%)` }}
+                    style={{ backgroundColor: `hsl(${hue(m.author_id ?? name)} 45% 40%)` }}
                     title={name}
                   >
                     {initials(name)}

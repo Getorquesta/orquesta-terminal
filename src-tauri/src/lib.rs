@@ -4,6 +4,7 @@ mod daemon;
 mod error;
 mod fs;
 mod git;
+mod history;
 mod ipc;
 mod pty;
 mod render_guard;
@@ -82,6 +83,13 @@ pub fn run() {
             transcripts::session_paths_info,
             transcripts::session_bundle_save,
             transcripts::session_bundle_open,
+            // Session history
+            history::session_history_list,
+            history::session_history_mark,
+            history::session_history_archive,
+            history::session_history_prepare,
+            history::session_history_excerpt,
+            history::session_history_summarize,
             // Git
             ipc::git_info,
             ipc::git_worktree_create,

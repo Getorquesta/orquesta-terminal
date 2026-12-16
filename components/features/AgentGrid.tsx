@@ -55,6 +55,7 @@ import { GeistMono } from 'geist/font/mono'
 import { Button } from '@/components/ui/button'
 import { Plus, X, Maximize2, GitBranch, LayoutGrid, Pencil, Cloud, Share2, Eye, Keyboard, Search, Check, ChevronDown, Link2, Users, Cpu, AlertTriangle, Folder, FolderOpen, Home, CornerLeftUp, PanelLeft, Loader2 } from 'lucide-react'
 import { TerminalSidebar } from './TerminalSidebar'
+import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { TerminalListSidebar, PluginDock, TerminalSwitcherDock } from './TerminalDock'
 import type { CellStatus, DockItem, PluginDockItem, QueueSort } from './TerminalDock'
 import { RemoteCell } from './RemoteCell'
@@ -168,6 +169,8 @@ const CLI_OPTIONS = [
   { value: 'shell', label: 'Shell' },
   { value: 'claude', label: 'Claude' },
   { value: 'orquesta', label: 'Orquesta' },
+  { value: 'codex', label: 'Codex' },
+  { value: 'gemini', label: 'Gemini' },
   { value: 'kimi', label: 'Kimi' },
   { value: 'kiro', label: 'Kiro' },
   { value: 'opencode', label: 'OpenCode' },
@@ -181,6 +184,8 @@ type CliType = (typeof CLI_OPTIONS)[number]['value']
 const CLI_TINT: Record<string, string> = {
   claude: '#d0752b',
   orquesta: '#14c48a',
+  codex: '#e6e8ec',
+  gemini: '#f472b6',
   kimi: '#b892ff',
   kiro: '#4c8dff',
   opencode: '#3bc9db',
@@ -1357,6 +1362,7 @@ function TerminalCell({
             {/* Transparent backdrop — click closes the panel */}
             <div className="absolute inset-0 z-10" onClick={() => setSidebarOpen(false)} />
             <div className="absolute left-0 top-0 h-full z-20 shadow-2xl">
+              <ErrorBoundary label="This panel" resetKey={railProjectId}>
               <TerminalSidebar
                 apiUrl={hostedApiUrl}
                 token={hostedToken}
@@ -1366,6 +1372,7 @@ function TerminalCell({
                 onSeed={seedInput}
                 onClose={() => setSidebarOpen(false)}
               />
+              </ErrorBoundary>
             </div>
           </>
         )}
@@ -1400,6 +1407,8 @@ export interface AgentGridHandle {
   closeActive: () => void
   /** Create one live terminal pane per external session, then tidy the grid. */
   importSessions: (specs: ImportSpec[]) => void
+  /** Make pane `cellId` the active one and give it the keyboard. */
+  focusPane: (cellId: string) => void
   /** Open a cloud agent's interactive session as a pane in the main workspace. */
   openRemote: (target: RemoteTarget) => string
   /** Open a project's real desktop as a pane in the main workspace. */
@@ -1479,6 +1488,8 @@ export interface PaneInfo {
   cliType: CliType
   /** 'running' = PTY is producing output right now. */
   status: 'running' | 'idle'
+  /** Conversation this pane runs, when its CLI resumes by id. */
+  resumeId?: string
 }
 
 type ViewMode = 'grid' | 'overlay'
@@ -3177,6 +3188,7 @@ function AgentGridInner({
   useEffect(() => {
     apiRef.current = {
       addTerminal: () => addCell(), arrange, closeActive, importSessions, openRemote, openRemoteDesktop,
+      focusPane: (cellId) => { setActive(cellId); cellApiRef.current.get(cellId)?.focus() },
       toggleOverlay, toggleLighting, toggleSidebar, cycleTerminal: cycleActive,
       searchActive: () => {
         const id = activeCellIdRef.current
@@ -3342,6 +3354,7 @@ function AgentGridInner({
       name: paneLabel(c, autoNames),
       cliType: c.cliType,
       status: statuses[c.id] === 'running' ? 'running' : 'idle',
+      resumeId: c.resumeId,
     })))
   }, [cells, statuses, onPanesChange, autoNames])
 
@@ -3821,7 +3834,7 @@ export const AgentGrid = forwardRef<AgentGridHandle, AgentGridProps>(function Ag
   const { containerRef, width } = useContainerWidth()
   const [height, setHeight] = useState(0)
   const apiRef = useRef<AgentGridHandle>({
-    addTerminal() {}, arrange() {}, closeActive() {}, importSessions() {}, searchActive() {},
+    addTerminal() {}, arrange() {}, closeActive() {}, importSessions() {}, focusPane() {}, searchActive() {},
     openRemote: () => '',
     openRemoteDesktop: () => '',
     toggleOverlay() {}, toggleLighting() {}, toggleSidebar() {}, cycleTerminal() {},
@@ -3834,6 +3847,7 @@ export const AgentGrid = forwardRef<AgentGridHandle, AgentGridProps>(function Ag
     closeActive: () => apiRef.current.closeActive(),
     searchActive: () => apiRef.current.searchActive(),
     importSessions: (specs) => apiRef.current.importSessions(specs),
+    focusPane: (cellId) => apiRef.current.focusPane(cellId),
     openRemote: (target) => apiRef.current.openRemote(target),
     openRemoteDesktop: (target) => apiRef.current.openRemoteDesktop(target),
     toggleOverlay: () => apiRef.current.toggleOverlay(),

@@ -1,6 +1,6 @@
 [package]
 name = "orquesta-terminal"
-version = "0.1.46"
+version = "0.1.47"
 edition = "2021"
 
 [lib]
@@ -48,6 +48,8 @@ uuid       = { version = "1", features = ["v4"] }
 chrono     = { version = "0.4", features = ["serde"] }
 dirs       = "5"
 which      = "7"
+# Kimi files its sessions under md5(work dir).
+md-5       = "0.10"
 regex      = "1"
 log        = "0.4"
 env_logger = "0.11"

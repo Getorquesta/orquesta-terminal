@@ -91,7 +91,7 @@ fn not_installed_command(bin: &str, install_hint: &str) -> (String, Vec<String>)
 
 /// Absolute path to `bin`, searching the login-shell PATH first (so GUI launches
 /// resolve nvm/npm-global installs) and falling back to the app's own PATH.
-fn resolve_bin(bin: &str) -> Option<String> {
+pub(crate) fn resolve_bin(bin: &str) -> Option<String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     if let Some(p) = login_shell_path() {
         if let Ok(path) = which::which_in(bin, Some(p), &cwd) {
@@ -152,7 +152,7 @@ const CLAUDE_SESSION_MARKERS: &[&str] = &[
     "CLAUDE_CODE_SSE_PORT",
 ];
 
-fn build_pty_env(env_extras: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn build_pty_env(env_extras: &[(String, String)]) -> Vec<(String, String)> {
     const MOUNT_PREFIX: &str = "/tmp/.mount_";
     // Variables the AppImage runtime uses for its own bookkeeping — never forward.
     const RUNTIME_VARS: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
@@ -268,6 +268,26 @@ fn claude_session_args(id: &str, exists: bool) -> Vec<String> {
     }
 }
 
+/// Args that make a non-claude CLI resume conversation `id`, around the user's
+/// own `base` flags. None when the CLI cannot resume by id (orquesta only has
+/// `--continue`) or the id is not one: the pane then starts fresh.
+fn resume_args(cli_type: &str, id: &str, base: &[String]) -> Option<Vec<String>> {
+    if !crate::history::is_session_id(id) {
+        return None;
+    }
+    let mut args = base.to_vec();
+    match cli_type {
+        "codex" => {
+            args.insert(0, "resume".into());
+            args.push(id.into());
+        }
+        "gemini" => args.extend(["--resume".into(), id.into()]),
+        "kimi" | "opencode" => args.extend(["--session".into(), id.into()]),
+        _ => return None,
+    }
+    Some(args)
+}
+
 /// Resolve CLI command + args from a cliType string.
 ///
 /// `skip_permissions` toggles the CLI's documented "skip all prompts" flag (see
@@ -327,6 +347,9 @@ fn resolve_command(
         }
     }
     base.extend(extra_args.iter().cloned());
+    if let Some(args) = resume_id.and_then(|id| resume_args(cli_type, id, &base)) {
+        base = args;
+    }
 
     match cli_type {
         "claude" => {
@@ -768,6 +791,16 @@ mod claude_session_tests {
     #[test]
     fn pins_a_fresh_conversation_to_the_same_id() {
         assert_eq!(claude_session_args(ID, false), vec!["--session-id", ID]);
+    }
+
+    #[test]
+    fn other_clis_resume_by_id_with_the_users_flags() {
+        let base = vec!["--yolo".to_string()];
+        assert_eq!(resume_args("codex", ID, &base).unwrap(), vec!["resume", "--yolo", ID]);
+        assert_eq!(resume_args("gemini", ID, &base).unwrap(), vec!["--yolo", "--resume", ID]);
+        assert_eq!(resume_args("opencode", "ses_1", &[]).unwrap(), vec!["--session", "ses_1"]);
+        assert!(resume_args("orquesta", ID, &base).is_none());
+        assert!(resume_args("codex", "--help", &base).is_none());
     }
 
     #[test]

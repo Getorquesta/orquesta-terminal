@@ -12,9 +12,13 @@ import { KanbanBoard } from '@/components/features/KanbanBoard'
 import { OperatorPanel } from '@/components/features/OperatorPanel'
 import { MeshPanel } from '@/components/features/MeshPanel'
 import { useKanban } from '@/hooks/useKanban'
+import HistoryPanel from '@/components/features/HistoryPanel'
+import { useSessionHistory } from '@/hooks/useSessionHistory'
+import type { HistorySession } from '@/lib/history'
 import { useHostedAuth, openAuthPage, type HostedAuth } from '@/hooks/useHostedAuth'
 import { CommandPalette, type Command } from '@/components/features/CommandPalette'
 import { Button } from '@/components/ui/button'
+import { ErrorBoundary } from '@/components/ui/error-boundary'
 import {
   ArrowLeft, ChevronDown, Wifi, WifiOff, Image as ImageIcon,
   Check, Terminal as TerminalIcon, Command as CommandIcon,
@@ -22,7 +26,7 @@ import {
   Cloud, ExternalLink, Loader2, CheckCircle2, AlertCircle, Clock,
   Star, Tag, MessageSquare, Send, Monitor, Puzzle,
   Activity, ScrollText, Server, Layers, Zap, PanelLeft, ArrowRightLeft,
-  Columns3, Search, Bot, Network,
+  Columns3, Search, Bot, Network, History,
 } from 'lucide-react'
 import { RemoteSessionModal } from '@/components/features/RemoteSessionModal'
 import { UpdateNotice } from '@/components/features/UpdateNotice'
@@ -91,12 +95,27 @@ export default function TerminalWorkspacePage() {
   const [boardOpen, setBoardOpen] = useState(false)
   const [operatorOpen, setOperatorOpen] = useState(false)
   const [meshOpen, setMeshOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [panes, setPanes] = useState<PaneInfo[]>([])
   const gridRef = useRef<AgentGridHandle>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { socket } = useTauri({ projectId, sessionToken })
   const hosted = useHostedAuth()
+  const history = useSessionHistory(hosted.auth)
+  const openPanes = useMemo(
+    () => new Map(panes.filter((p) => p.resumeId).map((p) => [`${p.cliType}:${p.resumeId}`, p.id])),
+    [panes],
+  )
+  const reopenSession = useCallback((s: HistorySession) => {
+    gridRef.current?.importSessions([{ cliType: s.cli as PaneInfo['cliType'], cwd: s.cwd, resumeId: s.id, name: s.title }])
+    setHistoryOpen(false)
+  }, [])
+  const focusPane = useCallback((paneId: string) => {
+    setHistoryOpen(false)
+    gridRef.current?.focusPane(paneId)
+  }, [])
+  const closeHistory = useCallback(() => setHistoryOpen(false), [])
 
   // Every `target="_blank"` in the app goes through the Rust opener instead of
   // the webview, which ignores it without saying so. See lib/open-external.ts.
@@ -108,6 +127,7 @@ export default function TerminalWorkspacePage() {
     setPanes((prev) => {
       if (prev.length === next.length && prev.every((p, i) =>
         p.id === next[i].id && p.status === next[i].status && p.name === next[i].name && p.cliType === next[i].cliType
+        && p.resumeId === next[i].resumeId
       )) return prev
       return next
     })
@@ -299,6 +319,14 @@ export default function TerminalWorkspacePage() {
       run: () => setMeshOpen(o => !o),
     })
     list.push({
+      id: 'view-history',
+      group: 'Navigate',
+      label: 'Toggle History',
+      hint: 'past sessions, what is pending, reopen',
+      icon: History,
+      run: () => setHistoryOpen(o => !o),
+    })
+    list.push({
       id: 'nav-dashboard',
       group: 'Navigate',
       label: 'Back to dashboard',
@@ -406,231 +434,234 @@ export default function TerminalWorkspacePage() {
         </div>
         )}
 
-        <div className="flex items-center gap-2">
-          {/* Command palette trigger */}
-          <button
-            onClick={() => setPaletteOpen(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
-            title="Command palette"
-          >
-            {keys.mod === '⌘' ? <CommandIcon className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
-            <kbd className="hidden font-mono text-[10px] text-zinc-500 sm:inline">{keys.combo(keys.mod, 'K')}</kbd>
-          </button>
-
-          {/* Background customizer */}
-          <div className="relative">
+        <nav aria-label="Workspace" className="flex shrink-0 items-center gap-2">
+          {/* Views — what fills the workspace */}
+          <div className={NAV_GROUP} role="group" aria-label="Views">
             <button
-              onClick={() => setBgOpen(o => !o)}
-              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
-              title="Customize background"
+              onClick={() => setHistoryOpen(o => !o)}
+              data-testid="history-toggle"
+              className={navItem(historyOpen)}
+              aria-pressed={historyOpen}
+              title="History — past sessions, what's pending, reopen"
+              aria-label="History"
             >
-              <ImageIcon className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Background</span>
+              <History className="h-3.5 w-3.5" />
+              <span className={NAV_LABEL}>History</span>
             </button>
-            {bgOpen && (
-              <>
-                <div className="fixed inset-0 z-10" onClick={() => setBgOpen(false)} />
-                <div className="glass-solid absolute right-0 top-full z-20 mt-2 w-72 rounded-xl p-3">
-                  <p className="mb-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Wallpaper</p>
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {WALLPAPERS.map(w => (
-                      <button
-                        key={w.id}
-                        onClick={() => updateBg({ wallpaper: w.id, url: '' })}
-                        title={w.label}
-                        className={`h-9 rounded-lg ring-1 transition-all ${
-                          bg.wallpaper === w.id && !bg.url
-                            ? 'ring-2 ring-green-400'
-                            : 'ring-white/10 hover:ring-white/30'
-                        }`}
-                        style={{ background: w.css || 'linear-gradient(135deg,#14171d,#0a0c10)' }}
-                      />
-                    ))}
-                  </div>
+            <button
+              onClick={() => setBoardOpen(o => !o)}
+              data-testid="board-toggle"
+              className={navItem(boardOpen)}
+              aria-pressed={boardOpen}
+              title={`Kanban mode — prompts as cards (${keys.combo(keys.mod, keys.shift, 'K')})`}
+              aria-label="Board"
+            >
+              <Columns3 className="h-3.5 w-3.5" />
+              <span className={NAV_LABEL}>Board</span>
+              {boardWaiting > 0 && (
+                <span className="rounded-full bg-violet-500/25 px-1 font-mono text-[10px] text-violet-200">{boardWaiting}</span>
+              )}
+            </button>
+            {hosted.isLoggedIn && (
+              <button
+                onClick={() => setTimelineOpen(o => !o)}
+                className={navItem(timelineOpen)}
+                aria-pressed={timelineOpen}
+                title="Prompt timeline from hosted"
+                aria-label="Timeline"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                <span className={NAV_LABEL}>Timeline</span>
+              </button>
+            )}
+            <button
+              onClick={() => setMeshOpen(o => !o)}
+              data-testid="mesh-toggle"
+              className={navItem(meshOpen)}
+              aria-pressed={meshOpen}
+              title="Mesh — which agents may ask which, and what they're asking now"
+              aria-label="Mesh"
+            >
+              <Network className="h-3.5 w-3.5" />
+              <span className={NAV_LABEL}>Mesh</span>
+            </button>
+            <button
+              onClick={() => setOperatorOpen(o => !o)}
+              data-testid="operator-toggle"
+              className={navItem(operatorOpen)}
+              aria-pressed={operatorOpen}
+              title="Operator — chat with your project's agent"
+              aria-label="Operator"
+            >
+              <Bot className="h-3.5 w-3.5" />
+              <span className={NAV_LABEL}>Operator</span>
+            </button>
+          </div>
 
-                  <p className="mb-1.5 mt-3 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Custom image</p>
-
-                  {/* Preset photo thumbnails */}
-                  <div className="mb-2 grid grid-cols-5 gap-1.5">
-                    {[
-                      { label: 'Mist',    url: 'https://images.unsplash.com/photo-1519681393784-d120267933ba?w=1600&q=80' },
-                      { label: 'Neon',    url: 'https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=1600&q=80' },
-                      { label: 'Forest',  url: 'https://images.unsplash.com/photo-1448375240586-882707db888b?w=1600&q=80' },
-                      { label: 'Ocean',   url: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1600&q=80' },
-                      { label: 'Galaxy',  url: 'https://images.unsplash.com/photo-1462331940025-496dfbfc7564?w=1600&q=80' },
-                    ].map(p => (
-                      <button
-                        key={p.url}
-                        onClick={() => updateBg({ url: p.url })}
-                        title={p.label}
-                        className={`h-9 rounded-lg ring-1 bg-cover bg-center transition-all ${
-                          bg.url === p.url
-                            ? 'ring-2 ring-green-400'
-                            : 'ring-white/10 hover:ring-white/30'
-                        }`}
-                        style={{ backgroundImage: `url(${p.url})` }}
-                      />
-                    ))}
-                  </div>
-
-                  <input
-                    value={bg.url.startsWith('data:') ? '' : bg.url}
-                    onChange={e => updateBg({ url: e.target.value })}
-                    placeholder={bg.url.startsWith('data:') ? 'Local image loaded' : 'https://…/wallpaper.jpg'}
-                    className="h-8 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-green-600/60 focus:outline-none focus:ring-1 focus:ring-green-600/40"
-                  />
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={onPickLocalImage}
-                    className="hidden"
-                  />
-                  <div className="mt-1.5 flex items-center gap-1.5">
-                    <button
-                      onClick={() => fileInputRef.current?.click()}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
-                    >
-                      <Upload className="h-3.5 w-3.5" /> From computer
-                    </button>
-                    {bg.url && (
-                      <button
-                        onClick={() => updateBg({ url: '' })}
-                        className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
-                        title="Remove custom image"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="mt-3 flex items-center justify-between">
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Opacity</span>
-                    <span className="font-mono text-[10px] text-zinc-400">{Math.round(bg.opacity * 100)}%</span>
-                  </div>
-                  <input
-                    type="range" min={0} max={1} step={0.05} value={bg.opacity}
-                    onChange={e => updateBg({ opacity: Number(e.target.value) })}
-                    className="mt-1 w-full accent-green-500"
-                  />
-
-                  <div className="mt-2 flex items-center justify-between">
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Blur</span>
-                    <span className="font-mono text-[10px] text-zinc-400">{bg.blur}px</span>
-                  </div>
-                  <input
-                    type="range" min={0} max={24} step={1} value={bg.blur}
-                    onChange={e => updateBg({ blur: Number(e.target.value) })}
-                    className="mt-1 w-full accent-green-500"
-                  />
-
-                  <div className="mt-2 flex items-center justify-between">
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Terminal opacity</span>
-                    <span className="font-mono text-[10px] text-zinc-400">{Math.round(bg.termOpacity * 100)}%</span>
-                  </div>
-                  <input
-                    type="range" min={0.2} max={1} step={0.05} value={bg.termOpacity}
-                    onChange={e => updateBg({ termOpacity: Number(e.target.value) })}
-                    className="mt-1 w-full accent-green-500"
-                  />
-                  <p className="mt-1 text-[10px] text-zinc-500">Lower it to let the wallpaper glow through the panes.</p>
-                </div>
-              </>
+          {/* Sessions — watch them, or bring one in */}
+          <div className={NAV_GROUP} role="group" aria-label="Sessions">
+            <TerminalMonitorButton socket={socket} panes={panes} readPaneTail={readPaneTail} />
+            <ExternalSessionsButton
+              socket={socket}
+              onImport={(specs) => gridRef.current?.importSessions(specs)}
+            />
+            {hosted.isLoggedIn && (
+              <button
+                onClick={() => setRemoteOpen(true)}
+                className={navItem(false)}
+                title="Open an interactive session on a project's cloud agent"
+                aria-label="Remote"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span className={NAV_LABEL}>Remote</span>
+              </button>
             )}
           </div>
 
-          {/* Operator — chat with the hosted project's agent */}
-          <button
-            onClick={() => setOperatorOpen(o => !o)}
-            data-testid="operator-toggle"
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-              operatorOpen
-                ? 'border-green-500/30 bg-green-500/10 text-green-300'
-                : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Operator — chat with your project's agent"
-          >
-            <Bot className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Operator</span>
-          </button>
-
-          {/* Mesh — the org's agent graph, read-only */}
-          <button
-            onClick={() => setMeshOpen(o => !o)}
-            data-testid="mesh-toggle"
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-              meshOpen
-                ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
-                : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Mesh — which agents may ask which, and what they're asking now"
-          >
-            <Network className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Mesh</span>
-          </button>
-
-          {/* Kanban mode — the prompt board */}
-          <button
-            onClick={() => setBoardOpen(o => !o)}
-            data-testid="board-toggle"
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-              boardOpen
-                ? 'border-violet-500/30 bg-violet-500/10 text-violet-300'
-                : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title={`Kanban mode — prompts as cards (${keys.combo(keys.mod, keys.shift, 'K')})`}
-          >
-            <Columns3 className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Board</span>
-            {boardWaiting > 0 && (
-              <span className="rounded-full bg-violet-500/25 px-1 font-mono text-[10px] text-violet-200">{boardWaiting}</span>
-            )}
-          </button>
-
-          {/* Hosted hook — report local CLI sessions to a hosted project */}
-          {hosted.isLoggedIn && (
+          {/* Utilities — icon only */}
+          <div className={NAV_GROUP} role="group" aria-label="Utilities">
             <button
-              onClick={() => setTimelineOpen(o => !o)}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-                timelineOpen
-                  ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-                  : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white'
-              }`}
-              title="Prompt timeline from hosted"
+              onClick={() => setPaletteOpen(true)}
+              className={navItem(false)}
+              title="Command palette"
+              aria-label="Command palette"
             >
-              <Clock className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Timeline</span>
+              {keys.mod === '⌘' ? <CommandIcon className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
             </button>
-          )}
-          {hosted.isLoggedIn && (
+            {/* Background customizer */}
+            <div className="relative">
+              <button
+                onClick={() => setBgOpen(o => !o)}
+                className={navItem(bgOpen)}
+                title="Customize background"
+                aria-label="Customize background"
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+              </button>
+              {bgOpen && (
+                <>
+                  <div className="fixed inset-0 z-10" onClick={() => setBgOpen(false)} />
+                  <div className="glass-solid absolute right-0 top-full z-20 mt-2 w-72 rounded-xl p-3">
+                    <p className="mb-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Wallpaper</p>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {WALLPAPERS.map(w => (
+                        <button
+                          key={w.id}
+                          onClick={() => updateBg({ wallpaper: w.id, url: '' })}
+                          title={w.label}
+                          className={`h-9 rounded-lg ring-1 transition-all ${
+                            bg.wallpaper === w.id && !bg.url
+                              ? 'ring-2 ring-green-400'
+                              : 'ring-white/10 hover:ring-white/30'
+                          }`}
+                          style={{ background: w.css || 'linear-gradient(135deg,#14171d,#0a0c10)' }}
+                        />
+                      ))}
+                    </div>
+
+                    <p className="mb-1.5 mt-3 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Custom image</p>
+
+                    {/* Preset photo thumbnails */}
+                    <div className="mb-2 grid grid-cols-5 gap-1.5">
+                      {[
+                        { label: 'Mist',    url: 'https://images.unsplash.com/photo-1519681393784-d120267933ba?w=1600&q=80' },
+                        { label: 'Neon',    url: 'https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=1600&q=80' },
+                        { label: 'Forest',  url: 'https://images.unsplash.com/photo-1448375240586-882707db888b?w=1600&q=80' },
+                        { label: 'Ocean',   url: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1600&q=80' },
+                        { label: 'Galaxy',  url: 'https://images.unsplash.com/photo-1462331940025-496dfbfc7564?w=1600&q=80' },
+                      ].map(p => (
+                        <button
+                          key={p.url}
+                          onClick={() => updateBg({ url: p.url })}
+                          title={p.label}
+                          className={`h-9 rounded-lg ring-1 bg-cover bg-center transition-all ${
+                            bg.url === p.url
+                              ? 'ring-2 ring-green-400'
+                              : 'ring-white/10 hover:ring-white/30'
+                          }`}
+                          style={{ backgroundImage: `url(${p.url})` }}
+                        />
+                      ))}
+                    </div>
+
+                    <input
+                      value={bg.url.startsWith('data:') ? '' : bg.url}
+                      onChange={e => updateBg({ url: e.target.value })}
+                      placeholder={bg.url.startsWith('data:') ? 'Local image loaded' : 'https://…/wallpaper.jpg'}
+                      className="h-8 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-green-600/60 focus:outline-none focus:ring-1 focus:ring-green-600/40"
+                    />
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={onPickLocalImage}
+                      className="hidden"
+                    />
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <button
+                        onClick={() => fileInputRef.current?.click()}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+                      >
+                        <Upload className="h-3.5 w-3.5" /> From computer
+                      </button>
+                      {bg.url && (
+                        <button
+                          onClick={() => updateBg({ url: '' })}
+                          className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+                          title="Remove custom image"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Opacity</span>
+                      <span className="font-mono text-[10px] text-zinc-400">{Math.round(bg.opacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range" min={0} max={1} step={0.05} value={bg.opacity}
+                      onChange={e => updateBg({ opacity: Number(e.target.value) })}
+                      className="mt-1 w-full accent-green-500"
+                    />
+
+                    <div className="mt-2 flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Blur</span>
+                      <span className="font-mono text-[10px] text-zinc-400">{bg.blur}px</span>
+                    </div>
+                    <input
+                      type="range" min={0} max={24} step={1} value={bg.blur}
+                      onChange={e => updateBg({ blur: Number(e.target.value) })}
+                      className="mt-1 w-full accent-green-500"
+                    />
+
+                    <div className="mt-2 flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Terminal opacity</span>
+                      <span className="font-mono text-[10px] text-zinc-400">{Math.round(bg.termOpacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range" min={0.2} max={1} step={0.05} value={bg.termOpacity}
+                      onChange={e => updateBg({ termOpacity: Number(e.target.value) })}
+                      className="mt-1 w-full accent-green-500"
+                    />
+                    <p className="mt-1 text-[10px] text-zinc-500">Lower it to let the wallpaper glow through the panes.</p>
+                  </div>
+                </>
+              )}
+            </div>
             <button
-              onClick={() => setRemoteOpen(true)}
-              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
-              title="Open an interactive session on a project's cloud agent"
+              onClick={() => setPluginsOpen(o => !o)}
+              className={navItem(pluginsOpen)}
+              aria-pressed={pluginsOpen}
+              title="Plugins & Integrations"
+              aria-label="Plugins"
             >
-              <Server className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Remote</span>
+              <Puzzle className="h-3.5 w-3.5" />
             </button>
-          )}
-          <ExternalSessionsButton
-            socket={socket}
-            onImport={(specs) => gridRef.current?.importSessions(specs)}
-          />
-          <TerminalMonitorButton socket={socket} panes={panes} readPaneTail={readPaneTail} />
-          <button
-            onClick={() => setPluginsOpen(o => !o)}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-              pluginsOpen
-                ? 'border-purple-500/30 bg-purple-500/10 text-purple-300'
-                : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Plugins & Integrations"
-          >
-            <Puzzle className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Plugins</span>
-          </button>
+          </div>
+
           <HostedHookPanel hosted={hosted} />
-        </div>
+        </nav>
       </header>
 
       {/* ── Workspace ── */}
@@ -655,31 +686,52 @@ export default function TerminalWorkspacePage() {
             the board dispatches into stays alive behind the overlay. */}
         {boardOpen && (
           <div className="absolute inset-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
-            <KanbanBoard board={board} panes={panes} onClose={() => setBoardOpen(false)} />
+            <ErrorBoundary label="The board">
+              <KanbanBoard board={board} panes={panes} onClose={() => setBoardOpen(false)} />
+            </ErrorBoundary>
           </div>
         )}
 
         {/* Operator — same overlay model as the board: panes stay alive behind it. */}
         {operatorOpen && (
           <div className="absolute inset-0 z-30 bg-zinc-950">
+            <ErrorBoundary label="Operator">
             <OperatorPanel
               auth={hosted.auth}
               connecting={hosted.loading}
               onConnect={() => { hosted.loginWithBrowser().catch(() => {}) }}
               onClose={() => setOperatorOpen(false)}
             />
+            </ErrorBoundary>
+          </div>
+        )}
+
+        {/* History — same overlay model: panes stay alive behind it. */}
+        {historyOpen && (
+          <div className="absolute inset-0 z-30 bg-zinc-950">
+            <ErrorBoundary label="History">
+              <HistoryPanel
+                history={history}
+                openPanes={openPanes}
+                onReopen={reopenSession}
+                onFocusPane={focusPane}
+                onClose={closeHistory}
+              />
+            </ErrorBoundary>
           </div>
         )}
 
         {/* Mesh — same overlay model: panes stay alive behind it. */}
         {meshOpen && (
           <div className="absolute inset-0 z-30 bg-zinc-950">
+            <ErrorBoundary label="Mesh">
             <MeshPanel
               auth={hosted.auth}
               connecting={hosted.loading}
               onConnect={() => { hosted.loginWithBrowser().catch(() => {}) }}
               onClose={() => setMeshOpen(false)}
             />
+            </ErrorBoundary>
           </div>
         )}
 
@@ -695,7 +747,9 @@ export default function TerminalWorkspacePage() {
           <>
             <div className="absolute inset-0 z-40" onClick={() => setTimelineOpen(false)} />
             <div className="absolute inset-y-0 right-0 z-50 max-w-full shadow-2xl">
-              <HostedTimeline auth={hosted.auth!} />
+              <ErrorBoundary label="The timeline">
+                <HostedTimeline auth={hosted.auth!} />
+              </ErrorBoundary>
             </div>
           </>
         )}
@@ -1026,11 +1080,12 @@ function HostedTimeline({ auth }: { auth: HostedAuth }) {
 /** Team chat tab — human team chat (Slack-style) backed by the hosted project.
  *  Talks to the CLI-token-authed /api/orquesta-cli/projects/:id/chat routes via
  *  the proxy, and polls for new messages (no socket available with an oclt_ token). */
-interface TeamChatAuthor { id: string; full_name: string | null; avatar_url: string | null; email: string | null }
-interface TeamChatMember { user_id: string; profile: TeamChatAuthor }
+interface TeamChatAuthor { id: string | null; full_name: string | null; avatar_url: string | null; email: string | null }
+interface TeamChatMember { user_id: string; profile?: TeamChatAuthor | null }
 interface TeamChatMessage {
   id: string
-  author_id: string
+  /** Null when an agent or a Slack user wrote it. */
+  author_id: string | null
   content: string
   created_at: string
   parent_message_id: string | null
@@ -1039,12 +1094,12 @@ interface TeamChatMessage {
   author?: TeamChatAuthor
 }
 
-function teamChatDisplayName(a?: TeamChatAuthor, fallbackId?: string): string {
+function teamChatDisplayName(a?: TeamChatAuthor, fallbackId?: string | null): string {
   return a?.full_name || a?.email?.split('@')[0] || (fallbackId ? `user-${fallbackId.slice(0, 4)}` : 'Unknown')
 }
 
 function memberName(m: TeamChatMember): string {
-  return m.profile.full_name || m.profile.email?.split('@')[0] || `user-${m.user_id.slice(0, 4)}`
+  return m.profile?.full_name || m.profile?.email?.split('@')[0] || `user-${m.user_id.slice(0, 4)}`
 }
 
 function teamChatInitials(name: string): string {
@@ -1153,7 +1208,7 @@ function TeamChatTab({ auth, selectedProjectId }: { auth: HostedAuth; selectedPr
     const excludeSelf = (m: TeamChatMember) => m.user_id !== currentUserId
     return members
       .filter(excludeSelf)
-      .filter(m => memberName(m).toLowerCase().includes(q) || (m.profile.email || '').toLowerCase().includes(q))
+      .filter(m => memberName(m).toLowerCase().includes(q) || (m.profile?.email || '').toLowerCase().includes(q))
       .slice(0, 6)
   }, [mentionQuery, members, currentUserId])
 
@@ -1244,7 +1299,7 @@ function TeamChatTab({ auth, selectedProjectId }: { auth: HostedAuth; selectedPr
           messages.map(m => {
             const mine = currentUserId != null && m.author_id === currentUserId
             const name = mine ? 'You' : teamChatDisplayName(m.author, m.author_id)
-            const hue = teamChatHue(m.author_id)
+            const hue = teamChatHue(m.author_id ?? name)
             return (
               <div key={m.id} className={`flex items-end gap-2 ${mine ? 'flex-row-reverse' : ''}`}>
                 {!mine && (
@@ -1300,7 +1355,7 @@ function TeamChatTab({ auth, selectedProjectId }: { auth: HostedAuth; selectedPr
                     {teamChatInitials(name)}
                   </span>
                   <span className="truncate">{name}</span>
-                  {m.profile.email && <span className="ml-auto truncate text-[9px] text-zinc-500">{m.profile.email}</span>}
+                  {m.profile?.email && <span className="ml-auto truncate text-[9px] text-zinc-500">{m.profile.email}</span>}
                 </button>
               )
             })}
@@ -1948,6 +2003,14 @@ interface MonitorSession {
   busy?: boolean
 }
 
+/** Title-bar buttons: grouped, one look for "open" whatever the panel is. */
+const NAV_GROUP = 'flex items-center gap-0.5 rounded-lg border border-white/10 bg-white/5 p-0.5'
+const NAV_LABEL = 'hidden xl:inline'
+const navItem = (active: boolean) =>
+  `flex h-7 items-center gap-1.5 rounded-md px-2 text-xs transition-colors ${
+    active ? 'bg-white/15 text-white' : 'text-zinc-400 hover:bg-white/10 hover:text-white'
+  }`
+
 function TerminalMonitorButton({ socket, panes, readPaneTail }: {
   socket: ReturnType<typeof useTauri>['socket']
   panes: PaneInfo[]
@@ -2035,11 +2098,12 @@ function TerminalMonitorButton({ socket, panes, readPaneTail }: {
     <div className="relative">
       <button
         onClick={() => setOpen(o => !o)}
-        className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+        className={navItem(open)}
+        aria-label="Monitor"
         title="Terminal monitor — live logs from all open terminals"
       >
         <Activity className="h-3.5 w-3.5" />
-        <span className="hidden sm:inline">Monitor</span>
+        <span className={NAV_LABEL}>Monitor</span>
         {activeCount > 0 && (
           <span className="rounded-full bg-green-500/20 px-1.5 text-[9px] font-mono text-green-300">
             {activeCount}
@@ -2293,11 +2357,12 @@ function ExternalSessionsButton({ socket, onImport }: {
     <div className="relative">
       <button
         onClick={() => setOpen(o => !o)}
-        className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+        className={navItem(open)}
+        aria-label="Import"
         title="Import external CLI sessions running on this machine"
       >
         <Monitor className="h-3.5 w-3.5" />
-        <span className="hidden sm:inline">Import</span>
+        <span className={NAV_LABEL}>Import</span>
         {sessions.some(s => s.isActive) && (
           <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-pulse" />
         )}

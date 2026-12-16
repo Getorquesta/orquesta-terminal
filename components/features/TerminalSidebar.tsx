@@ -16,7 +16,7 @@ import { hostedFetch } from '@/lib/tauri-proxy'
 
 interface NormTask {
   id: string
-  source: 'plan' | 'linear' | 'scheduled' | 'assigned'
+  source: 'plan' | 'ticket' | 'linear' | 'scheduled' | 'assigned'
   title: string
   subtitle?: string | null
   body?: string | null
@@ -37,9 +37,17 @@ type Tab = 'tasks' | 'timeline' | 'chat' | 'coord' | 'mail' | 'files'
 
 const SOURCE_STYLE: Record<NormTask['source'], { label: string; cls: string }> = {
   plan: { label: 'Plan', cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/25' },
+  ticket: { label: 'Ticket', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/25' },
   linear: { label: 'Linear', cls: 'bg-violet-500/15 text-violet-300 border-violet-500/25' },
   scheduled: { label: 'Sched', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
   assigned: { label: 'You', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25' },
+}
+
+// The cloud ships new task sources before this app knows them (that is how
+// 'ticket' crashed the whole window), so an unknown one gets a neutral chip.
+function sourceStyle(source: string): { label: string; cls: string } {
+  return SOURCE_STYLE[source as NormTask['source']]
+    ?? { label: source || 'Task', cls: 'bg-zinc-500/15 text-zinc-300 border-zinc-500/25' }
 }
 
 async function proxyGet<T>(apiUrl: string, token: string, path: string): Promise<T> {
@@ -264,7 +272,7 @@ function TasksPane({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-1 border-b border-zinc-800/70 px-1.5 py-1.5">
-        {(['all', 'plan', 'linear', 'scheduled', 'assigned'] as const).map((f) => {
+        {(['all', 'plan', 'ticket', 'linear', 'scheduled', 'assigned'] as const).map((f) => {
           const n = f === 'all' ? counts.all : counts[f] || 0
           const label = f === 'all' ? 'All' : SOURCE_STYLE[f].label
           return (
@@ -307,7 +315,7 @@ function TasksPane({
         ) : (
           <div className="space-y-1">
             {visible.map((t) => {
-              const s = SOURCE_STYLE[t.source]
+              const s = sourceStyle(t.source)
               const just = seededId === t.id
               return (
                 <div key={t.id} className="group rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 hover:border-zinc-700">

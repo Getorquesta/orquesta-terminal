@@ -382,6 +382,8 @@ export function TerminalSwitcherDock({
 const CLI_ACCENT: Record<string, string> = {
   claude: '#d0752b',
   orquesta: '#14c48a',
+  codex: '#e6e8ec',
+  gemini: '#f472b6',
   kimi: '#b892ff',
   kiro: '#4c8dff',
   opencode: '#3bc9db',

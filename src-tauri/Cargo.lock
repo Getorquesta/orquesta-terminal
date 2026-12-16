@@ -2161,6 +2161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2594,7 +2604,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orquesta-terminal"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2603,6 +2613,7 @@ dependencies = [
  "futures-util",
  "libc",
  "log",
+ "md-5",
  "once_cell",
  "portable-pty",
  "regex",
