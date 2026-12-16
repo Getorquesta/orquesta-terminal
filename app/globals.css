@@ -226,6 +226,13 @@ select option { background-color: #14171d; color: #cfd4de; }
   animation: rise-in 480ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* Without a GPU every frame of a looping animation recomposites on the CPU: the
+   10px "working" spinners alone took typing from ~25 to 140-190 ms per key.
+   They stay visible, just still. See lib/software-rendering.ts. */
+html[data-software-rendering] :is(.animate-spin, .animate-pulse, .animate-ping) {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in, .animate-rise, .caret { animation: none; }
   .card-glow:hover { transform: none; }

@@ -1,4 +1,5 @@
 import type { Terminal } from '@xterm/xterm'
+import { isSoftwareRendering } from './software-rendering'
 
 /**
  * Which painter xterm.js uses for a pane.
@@ -10,10 +11,14 @@ import type { Terminal } from '@xterm/xterm'
  * has open. On this app it showed up as the webview process pinning a core
  * while the Rust side sat near idle.
  *
- * WebGL is the fastest of the three; canvas is the safe middle ground when
- * there is no GL context to be had — which is a real possibility on Linux,
- * where we force `WEBKIT_DISABLE_DMABUF_RENDERER=1` to dodge the black-window
- * bug and WebKitGTK ends up compositing in software.
+ * With a GPU, WebGL is the fastest of the three and canvas the middle ground
+ * when there is no GL context to be had.
+ *
+ * Software rendering (Linux, src-tauri/src/render_guard.rs) inverts that order.
+ * llvmpipe still hands out a WebGL2 context, so nothing throws, but every frame
+ * is rasterized on the CPU and copied back. Measured in WebKitGTK with two panes
+ * redrawing a TUI frame at 12 Hz: webgl 294% CPU and 187 ms p95 echo, canvas
+ * 90% / 155 ms, dom 48% / 68 ms. So there the DOM renderer is the right one.
  */
 export type TerminalRenderer = 'webgl' | 'canvas' | 'dom'
 
@@ -55,6 +60,7 @@ export async function attachRenderer(term: Terminal): Promise<TerminalRenderer> 
   const forced = readOverride()
   if (forced === 'dom') return 'dom'
   if (forced === 'canvas') return attachCanvas(term)
+  if (!forced && (await isSoftwareRendering())) return 'dom'
 
   try {
     const { WebglAddon } = await import('@xterm/addon-webgl')

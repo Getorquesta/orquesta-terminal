@@ -12,6 +12,7 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { MonitorCog, X } from 'lucide-react'
+import { markSoftwareRendering } from '@/lib/software-rendering'
 
 interface RenderDiagnostics {
   mode: string
@@ -27,6 +28,8 @@ const DISMISS_KEY = 'orquesta.render.dismissedFailure'
 
 export function RenderNotice() {
   const [info, setInfo] = useState<RenderDiagnostics | null>(null)
+
+  useEffect(() => { void markSoftwareRendering() }, [])
 
   useEffect(() => {
     let cancelled = false

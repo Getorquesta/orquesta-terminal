@@ -208,8 +208,26 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Called from the window/exit events. Idempotent.
 pub fn mark_shutdown() {
-    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Closed before the watchdog's first look: this launch says nothing about
+    // the driver. Left pending, the next launch would count it as a crash and
+    // pin the app to software rendering for good.
+    #[cfg(target_os = "linux")]
+    if LAUNCHED.get().is_some_and(|t| t.elapsed() <= POLL_INTERVAL) {
+        let mut state = read_state();
+        if state.pending {
+            state.pending = false;
+            write_state(&state);
+            log_line("closed before the renderer check — not counted as a failure");
+        }
+    }
 }
+
+/// When the watchdog started.
+#[cfg(target_os = "linux")]
+static LAUNCHED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_shutting_down() -> bool {
@@ -257,6 +275,7 @@ fn renderer_alive() -> bool {
 /// Watch the renderer for the life of the app, and escalate if it dies.
 #[cfg(target_os = "linux")]
 pub fn start_watchdog(app: tauri::AppHandle, booted_mode: String) {
+    let _ = LAUNCHED.set(std::time::Instant::now());
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         let mut seen = false;
@@ -353,6 +372,9 @@ fn escalate(app: &tauri::AppHandle, booted_mode: &str, what: &str) {
 #[derive(Serialize)]
 pub struct RenderDiagnostics {
     pub mode: String,
+    /// Whether THIS process renders on the CPU. `mode` is what the next launch
+    /// will use, and misses a LIBGL_ALWAYS_SOFTWARE set by the user.
+    pub software: bool,
     pub failures: u32,
     pub reason: Option<String>,
     pub last_failure: Option<String>,
@@ -364,6 +386,9 @@ pub fn render_diagnostics() -> RenderDiagnostics {
     let state = read_state();
     RenderDiagnostics {
         mode: state.mode,
+        software: cfg!(target_os = "linux")
+            && std::env::var("LIBGL_ALWAYS_SOFTWARE")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "y")),
         failures: state.failures,
         reason: state.reason,
         last_failure: state.last_failure,
