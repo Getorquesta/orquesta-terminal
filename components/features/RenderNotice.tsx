@@ -7,7 +7,8 @@
 // LIBGL_ALWAYS_SOFTWARE=1. That recovery is invisible, which is a problem of its
 // own — software rendering is noticeably slower, and a user who is not told will
 // read it as Orquesta being sluggish. So say it once, with the log path, and
-// stay quiet until a NEW failure happens.
+// stay quiet until a NEW failure happens. The app retries the GPU by itself when
+// the driver changes or after a week; the button does it now.
 
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
@@ -28,6 +29,7 @@ const DISMISS_KEY = 'orquesta.render.dismissedFailure'
 
 export function RenderNotice() {
   const [info, setInfo] = useState<RenderDiagnostics | null>(null)
+  const [confirming, setConfirming] = useState(false)
 
   useEffect(() => { void markSoftwareRendering() }, [])
 
@@ -75,6 +77,16 @@ export function RenderNotice() {
     setInfo(null)
   }
 
+  // Relaunches the app, which closes the terminals in this window, so it asks
+  // once more before doing it.
+  const tryGpu = () => {
+    if (!confirming) {
+      setConfirming(true)
+      return
+    }
+    void invoke('render_try_gpu').catch(() => setConfirming(false))
+  }
+
   return (
     <div className="glass fixed bottom-14 left-4 z-50 max-w-sm rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2.5 text-[11px]">
       <div className="flex items-start gap-2">
@@ -83,9 +95,14 @@ export function RenderNotice() {
           <p className="font-medium text-amber-200">Running in software rendering</p>
           <p className="mt-1 text-zinc-300">
             {info.reason ?? 'The graphics driver crashed the window renderer.'} Everything works, but
-            drawing is slower. Updating your graphics driver fixes it; after that, launch with{' '}
-            <code className="rounded bg-black/40 px-1">ORQUESTA_FORCE_GPU=1</code> to go back.
+            drawing is slower. The app retries the GPU on its own after a driver update or a week.
           </p>
+          <button
+            onClick={tryGpu}
+            className="mt-2 rounded border border-amber-500/40 px-2 py-0.5 text-amber-200 hover:bg-amber-500/10"
+          >
+            {confirming ? 'Restart now? Open terminals close' : 'Try the GPU again'}
+          </button>
           {info.logPath && (
             <p className="mt-1 break-all text-zinc-500">Log: {info.logPath}</p>
           )}

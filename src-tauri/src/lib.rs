@@ -130,6 +130,7 @@ pub fn run() {
             ipc::hosted_upload,
             // Graphics diagnostics
             render_guard::render_diagnostics,
+            render_guard::render_try_gpu,
             // Updates
             updater::check_for_update,
             updater::can_self_update,
