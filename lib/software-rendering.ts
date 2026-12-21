@@ -19,5 +19,8 @@ export function isSoftwareRendering(): Promise<boolean> {
 
 /** Mark the document so globals.css can drop looping animations. */
 export async function markSoftwareRendering(): Promise<void> {
+  if ('__TAURI_INTERNALS__' in window && /Linux/.test(navigator.userAgent)) {
+    document.documentElement.dataset.linuxWebview = ''
+  }
   if (await isSoftwareRendering()) document.documentElement.dataset.softwareRendering = ''
 }

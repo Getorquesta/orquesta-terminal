@@ -233,6 +233,15 @@ html[data-software-rendering] :is(.animate-spin, .animate-pulse, .animate-ping) 
   animation: none !important;
 }
 
+/* WebKitGTK repaints the whole window for every frame, even with a working GPU:
+   one 10px "working" spinner kept the webview at ~95% of a core, against ~3%
+   standing still. Fewer frames per turn did not help, since each one costs
+   100 ms+ of CPU. So on Linux the markers that stay on for as long as an agent
+   runs are still. Brief loading spinners (svg) keep turning. */
+html[data-linux-webview] :is(span.animate-spin, .animate-pulse, .animate-ping) {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-in, .animate-rise, .caret { animation: none; }
   .card-glow:hover { transform: none; }
