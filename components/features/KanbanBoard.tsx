@@ -30,7 +30,7 @@ import { useKeyLabels } from '@/lib/platform'
 const COLUMN_STYLE: Record<ColumnId, { dot: string; text: string; ring: string; over: string }> = {
   todo: { dot: 'bg-zinc-400', text: 'text-zinc-300', ring: 'border-zinc-800', over: 'border-zinc-500/50 bg-zinc-500/5' },
   running: { dot: 'bg-cyan-400 animate-pulse', text: 'text-cyan-300', ring: 'border-cyan-500/20', over: 'border-cyan-500/50 bg-cyan-500/5' },
-  review: { dot: 'bg-violet-400', text: 'text-violet-300', ring: 'border-violet-500/20', over: 'border-violet-500/50 bg-violet-500/5' },
+  review: { dot: 'bg-amber-400', text: 'text-amber-300', ring: 'border-amber-500/20', over: 'border-amber-500/50 bg-amber-500/5' },
   done: { dot: 'bg-emerald-500', text: 'text-emerald-300', ring: 'border-emerald-500/20', over: 'border-emerald-500/50 bg-emerald-500/5' },
 }
 
@@ -626,7 +626,7 @@ export function KanbanBoard({
         <span className="hidden font-mono text-[10px] text-zinc-500 sm:inline">
           {panes.length} agent{panes.length === 1 ? '' : 's'}
           {running > 0 && <span className="text-cyan-400"> · {running} running</span>}
-          {waiting > 0 && <span className="text-violet-300"> · {waiting} awaiting approval</span>}
+          {waiting > 0 && <span className="text-amber-300"> · {waiting} awaiting approval</span>}
         </span>
         <label
           className="ml-auto flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400 hover:text-zinc-200"

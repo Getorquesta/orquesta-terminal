@@ -1490,6 +1490,8 @@ export interface PaneInfo {
   status: 'running' | 'idle'
   /** Conversation this pane runs, when its CLI resumes by id. */
   resumeId?: string
+  /** Where its turn stands: working, asking you, finished and unseen. */
+  queue?: QueueEntry
 }
 
 type ViewMode = 'grid' | 'overlay'
@@ -3355,8 +3357,9 @@ function AgentGridInner({
       cliType: c.cliType,
       status: statuses[c.id] === 'running' ? 'running' : 'idle',
       resumeId: c.resumeId,
+      queue: queue[c.id],
     })))
-  }, [cells, statuses, onPanesChange, autoNames])
+  }, [cells, statuses, queue, onPanesChange, autoNames])
 
   // Shared cell renderer so grid + overlay modes stay in lockstep on props.
   // A pane bound to a cloud agent renders the remote variant — same window

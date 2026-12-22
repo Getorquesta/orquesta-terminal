@@ -9,6 +9,8 @@ import { hostedFetch } from '@/lib/tauri-proxy'
 import pkg from '../package.json'
 import { AgentGrid, type AgentGridHandle, type ImportSpec, type PaneInfo } from '@/components/features/AgentGrid'
 import { KanbanBoard } from '@/components/features/KanbanBoard'
+import { AgentOverview } from '@/components/features/AgentOverview'
+import { buildOverview, sameQueue } from '@/lib/overview'
 import { OperatorPanel } from '@/components/features/OperatorPanel'
 import { MeshPanel } from '@/components/features/MeshPanel'
 import { useKanban } from '@/hooks/useKanban'
@@ -93,6 +95,7 @@ export default function TerminalWorkspacePage() {
   // Kanban mode. The grid stays MOUNTED underneath (the board is an overlay) —
   // unmounting it would kill every PTY the board is supposed to be driving.
   const [boardOpen, setBoardOpen] = useState(false)
+  const [overviewOpen, setOverviewOpen] = useState(false)
   const [operatorOpen, setOperatorOpen] = useState(false)
   const [meshOpen, setMeshOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -113,9 +116,17 @@ export default function TerminalWorkspacePage() {
   }, [])
   const focusPane = useCallback((paneId: string) => {
     setHistoryOpen(false)
+    setOverviewOpen(false)
     gridRef.current?.focusPane(paneId)
   }, [])
   const closeHistory = useCallback(() => setHistoryOpen(false), [])
+  const closeOverview = useCallback(() => setOverviewOpen(false), [])
+  // The overview is the only view reachable from two places, so it clears the
+  // others instead of opening underneath one of them.
+  const toggleOverview = useCallback(() => {
+    setOverviewOpen((o) => !o)
+    setBoardOpen(false); setOperatorOpen(false); setMeshOpen(false); setHistoryOpen(false)
+  }, [])
 
   // Every `target="_blank"` in the app goes through the Rust opener instead of
   // the webview, which ignores it without saying so. See lib/open-external.ts.
@@ -127,7 +138,7 @@ export default function TerminalWorkspacePage() {
     setPanes((prev) => {
       if (prev.length === next.length && prev.every((p, i) =>
         p.id === next[i].id && p.status === next[i].status && p.name === next[i].name && p.cliType === next[i].cliType
-        && p.resumeId === next[i].resumeId
+        && p.resumeId === next[i].resumeId && sameQueue(p.queue, next[i].queue)
       )) return prev
       return next
     })
@@ -319,6 +330,14 @@ export default function TerminalWorkspacePage() {
       run: () => setMeshOpen(o => !o),
     })
     list.push({
+      id: 'view-overview',
+      group: 'Navigate',
+      label: 'Toggle Overview',
+      hint: 'every session, the ones that need you first',
+      icon: LayoutGrid,
+      run: toggleOverview,
+    })
+    list.push({
       id: 'view-history',
       group: 'Navigate',
       label: 'Toggle History',
@@ -344,11 +363,12 @@ export default function TerminalWorkspacePage() {
     }
 
     return list
-  }, [projects, projectId, updateBg, router, online, keys])
+  }, [projects, projectId, updateBg, router, online, keys, toggleOverview])
 
   // Cards sitting in Review — the count badge on the Board button is the whole
   // point of the mode: "N agent results need your approval".
   const boardWaiting = board.byColumn.review.length
+  const overview = useMemo(() => buildOverview(panes), [panes])
 
   // ⌘⇧K / Ctrl+Shift+K flips between the grid and the board.
   useEffect(() => {
@@ -438,6 +458,20 @@ export default function TerminalWorkspacePage() {
           {/* Views — what fills the workspace */}
           <div className={NAV_GROUP} role="group" aria-label="Views">
             <button
+              onClick={toggleOverview}
+              data-testid="overview-toggle"
+              className={navItem(overviewOpen)}
+              aria-pressed={overviewOpen}
+              title="Overview — every session, the ones that need you first"
+              aria-label="Overview"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span className={NAV_LABEL}>Overview</span>
+              {overview.needsYou.length > 0 && (
+                <span className="rounded-full bg-amber-400/20 px-1 font-mono text-[10px] text-amber-200">{overview.needsYou.length}</span>
+              )}
+            </button>
+            <button
               onClick={() => setHistoryOpen(o => !o)}
               data-testid="history-toggle"
               className={navItem(historyOpen)}
@@ -459,7 +493,7 @@ export default function TerminalWorkspacePage() {
               <Columns3 className="h-3.5 w-3.5" />
               <span className={NAV_LABEL}>Board</span>
               {boardWaiting > 0 && (
-                <span className="rounded-full bg-violet-500/25 px-1 font-mono text-[10px] text-violet-200">{boardWaiting}</span>
+                <span className="rounded-full bg-amber-400/20 px-1 font-mono text-[10px] text-amber-200">{boardWaiting}</span>
               )}
             </button>
             {hosted.isLoggedIn && (
@@ -692,6 +726,15 @@ export default function TerminalWorkspacePage() {
           </div>
         )}
 
+        {/* Overview — same overlay model: panes stay alive behind it. */}
+        {overviewOpen && (
+          <div className="absolute inset-0 z-30 bg-zinc-950">
+            <ErrorBoundary label="The overview">
+              <AgentOverview panes={panes} readPaneTail={readPaneTail} onFocusPane={focusPane} onClose={closeOverview} />
+            </ErrorBoundary>
+          </div>
+        )}
+
         {/* Operator — same overlay model as the board: panes stay alive behind it. */}
         {operatorOpen && (
           <div className="absolute inset-0 z-30 bg-zinc-950">
@@ -785,6 +828,24 @@ export default function TerminalWorkspacePage() {
       {/* ── Status bar ── */}
       <footer className="glass relative z-20 flex items-center justify-between gap-3 px-4 py-1.5 text-[11px]">
         <div className="flex items-center gap-4">
+          {(overview.working.length > 0 || overview.needsYou.length > 0) && (
+            <button
+              onClick={toggleOverview}
+              data-testid="status-sessions"
+              title="Open the overview"
+              className="flex items-center gap-1.5 whitespace-nowrap tabular-nums text-zinc-400 transition-colors hover:text-zinc-100"
+            >
+              <span>{overview.working.length} working</span>
+              {overview.needsYou.length > 0 && (
+                <>
+                  <span aria-hidden className="text-zinc-600">·</span>
+                  <span className="text-amber-300">
+                    {overview.needsYou.length === 1 ? '1 needs you' : `${overview.needsYou.length} need you`}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
           <span className="flex items-center gap-1.5">
             <span className={`h-1.5 w-1.5 rounded-full ${online ? 'bg-green-400 shadow-[0_0_6px_rgba(20,196,138,0.9)]' : 'bg-zinc-600'}`} />
             <span className={online ? 'text-green-300' : 'text-zinc-500'}>

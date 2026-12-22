@@ -32,7 +32,7 @@ export type ColumnId = (typeof COLUMNS)[number]
 export const COLUMN_META: Record<ColumnId, { label: string; hint: string; accent: string }> = {
   todo: { label: 'To do', hint: 'Prompts waiting to be sent — Run one or drag it into Running', accent: 'zinc' },
   running: { label: 'Running', hint: 'Live in a terminal right now', accent: 'cyan' },
-  review: { label: 'Review', hint: 'Agent finished — approve or rework', accent: 'violet' },
+  review: { label: 'Review', hint: 'Agent finished — approve or rework', accent: 'amber' },
   done: { label: 'Done', hint: 'Approved', accent: 'emerald' },
 }
 
