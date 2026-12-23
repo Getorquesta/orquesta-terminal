@@ -18,7 +18,7 @@ use crate::state::{Alive, AppState, CloudConn, RdViewer, SharedTerminalInfo};
 /// server never handles the upgrade, so the connection hangs open until the
 /// user gives up. Self-hosted OSS serves both from one origin, so only the
 /// cloud host is remapped.
-const CLOUD_WS_URL: &str = "wss://ws.orquesta.live";
+const CLOUD_WS_URL: &str = "wss://ws.getorquesta.com";
 
 /// Host part of a base URL, without scheme, path or trailing slash.
 fn url_host(url: &str) -> &str {
@@ -31,8 +31,8 @@ fn url_host(url: &str) -> &str {
 }
 
 /// Derive the WebSocket URL from an API base URL.
-/// "https://getorquesta.com"  → "wss://ws.orquesta.live"  (see CLOUD_WS_URL)
-/// "https://ws.orquesta.live" → "wss://ws.orquesta.live"
+/// "https://getorquesta.com"  → "wss://ws.getorquesta.com"  (see CLOUD_WS_URL)
+/// "https://ws.getorquesta.com" → "wss://ws.getorquesta.com"
 /// "http://localhost:3000"    → "ws://localhost:3000"
 fn to_ws_url(api_url: &str) -> String {
     if matches!(url_host(api_url), "getorquesta.com" | "www.getorquesta.com") {
@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(to_ws_url("https://getorquesta.com"), CLOUD_WS_URL);
         assert_eq!(to_ws_url("https://getorquesta.com/"), CLOUD_WS_URL);
         assert_eq!(to_ws_url("https://www.getorquesta.com"), CLOUD_WS_URL);
-        assert_eq!(to_ws_url("https://ws.orquesta.live"), CLOUD_WS_URL);
+        assert_eq!(to_ws_url("https://ws.getorquesta.com"), CLOUD_WS_URL);
     }
 
     #[test]

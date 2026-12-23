@@ -54,7 +54,7 @@ default-src 'self' ipc: http://ipc.localhost;
 script-src  'self' 'unsafe-inline' 'unsafe-eval';
 style-src   'self' 'unsafe-inline';
 img-src     'self' data: https:;
-connect-src 'self' https://getorquesta.com https://ws.orquesta.live
+connect-src 'self' https://getorquesta.com https://ws.getorquesta.com
             https://apumail.com https://sudosudo.dev
             https://apuchat.com https://trustops.eu
 ```
