@@ -299,7 +299,6 @@ fn resolve_command(
     skip_permissions: bool,
     extra_args: &[String],
     hosted_user_id: Option<&str>,
-    hosted_token: Option<&str>,
     hosted_api_url: Option<&str>,
     hosted_project_id: Option<&str>,
     hosted_project_name: Option<&str>,
@@ -331,9 +330,6 @@ fn resolve_command(
         // and for a legacy token minted with created_by NULL, to an arbitrary
         // org member, which is how Oscar's prompts showed up as Fernando's.
         env_extras.push(("ORQUESTA_REPORT_USER_ID".into(), uid.into()));
-    }
-    if let Some(tok) = hosted_token {
-        env_extras.push(("ORQUESTA_HOSTED_TOKEN".into(), tok.into()));
     }
     if let Some(url) = hosted_api_url {
         env_extras.push(("ORQUESTA_HOSTED_API_URL".into(), url.into()));
@@ -391,7 +387,6 @@ pub async fn spawn_session(
     skip_permissions: bool,
     extra_args: Vec<String>,
     hosted_user_id: Option<String>,
-    hosted_token: Option<String>,
     hosted_api_url: Option<String>,
     hosted_project_id: Option<String>,
     hosted_project_name: Option<String>,
@@ -403,7 +398,6 @@ pub async fn spawn_session(
         skip_permissions,
         &extra_args,
         hosted_user_id.as_deref(),
-        hosted_token.as_deref(),
         hosted_api_url.as_deref(),
         hosted_project_id.as_deref(),
         hosted_project_name.as_deref(),

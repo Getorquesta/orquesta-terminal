@@ -858,7 +858,7 @@ function TerminalCell({
         socket?.emit('session:start', {
           sessionId, cellId, cliType, rows: term.rows, cols: term.cols,
           skipPermissions: launch.skipPermissions, extraArgs: launch.extraArgs,
-          hostedApiUrl: hostedRef.current.apiUrl, hostedToken: hostedRef.current.token,
+          hostedApiUrl: hostedRef.current.apiUrl,
           hostedUserId: hostedRef.current.userId,
           // Which project THIS pane is bound to. orquesta-cli reads it as
           // ORQUESTA_PROJECT_ID; without it the CLI's "Connected to:" banner

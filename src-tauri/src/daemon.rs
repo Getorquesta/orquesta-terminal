@@ -247,8 +247,9 @@ pub async fn start_daemon(
 
     // Build command
     let mut cmd = tokio::process::Command::new(&bin);
+    // The token goes by environment: argv is readable by every user (`ps`).
     cmd.arg("--daemon")
-        .arg("--token").arg(&oat_token)
+        .env("ORQUESTA_AGENT_TOKEN", &oat_token)
         .arg("--working-dir").arg(&work_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

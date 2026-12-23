@@ -32,7 +32,7 @@ fn is_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
-fn projects_root() -> Option<PathBuf> {
+pub fn projects_root() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("projects"))
 }
 
@@ -48,6 +48,21 @@ pub fn find_transcript(root: &Path, id: &str) -> Option<PathBuf> {
         .map(|e| e.path().join(&file))
         .filter(|p| p.is_file())
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+/// `file` as a real path, only if it is a transcript of `root`: a regular
+/// `<project>/<session>.jsonl` once every symlink is resolved. The webview sends
+/// this path back from the session list, so it is checked, not trusted.
+pub fn resolve_transcript(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let denied = || "not a Claude session file".to_string();
+    let root = root.canonicalize().map_err(|_| denied())?;
+    let path = Path::new(file).canonicalize().map_err(|_| denied())?;
+    let inside = path.parent().and_then(Path::parent) == Some(root.as_path());
+    if inside && path.extension().is_some_and(|e| e == "jsonl") && path.is_file() {
+        Ok(path)
+    } else {
+        Err(denied())
+    }
 }
 
 /// The first `cwd` a transcript records (the folder claude ran in).
@@ -224,6 +239,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn only_transcripts_can_be_attached() {
+        let base = tmp_root("attach");
+        let root = base.join("projects");
+        let project = root.join("-srv-app");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        let ok = project.join(format!("{ID}.jsonl"));
+        std::fs::write(&ok, "{}\n").unwrap();
+        std::fs::write(project.join("notes.txt"), "x").unwrap();
+        std::fs::write(project.join("sub").join("deep.jsonl"), "x").unwrap();
+        std::fs::write(base.join("secret.jsonl"), "x").unwrap();
+        let attach = |p: &Path| resolve_transcript(&root, p.to_str().unwrap());
+
+        assert_eq!(attach(&ok).unwrap(), ok.canonicalize().unwrap());
+        assert!(attach(&project.join("notes.txt")).is_err());
+        assert!(attach(&project.join("sub").join("deep.jsonl")).is_err());
+        assert!(attach(&base.join("secret.jsonl")).is_err());
+        assert!(attach(&project.join("../../secret.jsonl")).is_err());
+        assert!(attach(&project.join("missing.jsonl")).is_err());
+        assert!(attach(&project).is_err());
+        #[cfg(unix)]
+        {
+            let link = project.join("link.jsonl");
+            std::os::unix::fs::symlink(base.join("secret.jsonl"), &link).unwrap();
+            assert!(attach(&link).is_err());
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

@@ -158,6 +158,11 @@ pub async fn attach_external_session(
     file: String,
     state: Arc<AppState>,
 ) -> Result<(), String> {
+    let root = crate::transcripts::projects_root().ok_or("Cannot find home directory")?;
+    let file_path = crate::transcripts::resolve_transcript(&root, &file)?
+        .to_string_lossy()
+        .into_owned();
+
     // If already attached, detach first
     detach_external_session(&session_id, &state);
 
@@ -170,7 +175,6 @@ pub async fn attach_external_session(
 
     let state_clone = Arc::clone(&state);
     let sid = session_id.clone();
-    let file_path = file.clone();
 
     tauri::async_runtime::spawn(async move {
         // Read last 50 lines first
