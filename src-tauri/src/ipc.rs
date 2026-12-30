@@ -393,7 +393,7 @@ pub async fn terminal_share(
     .await;
 
     // Phase 5: Register the share via REST API (best-effort; don't fail the whole call)
-    let _ = crate::cloud::register_share(
+    let registered = crate::cloud::register_share(
         &api_url,
         &cli_token,
         &project_id,
@@ -404,6 +404,10 @@ pub async fn terminal_share(
         allow_control.unwrap_or(false),
     )
     .await;
+    // Without its row the dashboard does not list this terminal: say why.
+    if let Err(e) = &registered {
+        eprintln!("[share] {session_id}: {e}");
+    }
 
     // Phase 5: Emit session:started on the cloud channel
     {
@@ -433,6 +437,7 @@ pub async fn terminal_share(
                 "shared": true,
                 "projectId": project_id,
                 "connected": conn_result.is_ok(),
+                "registered": registered.is_ok(),
             }),
         )
         .ok();
@@ -1121,6 +1126,11 @@ pub async fn hosted_proxy(
     }
 
     let resp = req.send().await.map_err(|e| e.to_string())?;
+    json_or_error(resp).await
+}
+
+/// The JSON body of a successful answer, or the server's reason for refusing.
+async fn json_or_error(resp: reqwest::Response) -> Result<Value, String> {
     let status = resp.status();
     let json_body: Value = resp.json().await.unwrap_or(json!({}));
 
@@ -1161,8 +1171,7 @@ pub async fn hosted_upload(
         .await
         .map_err(|e| e.to_string())?;
 
-    let json_body: Value = resp.json().await.unwrap_or(json!({}));
-    Ok(json_body)
+    json_or_error(resp).await
 }
 
 #[cfg(test)]
@@ -1181,6 +1190,25 @@ mod tests {
         ] {
             assert!(hosted_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_an_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn answer(status: &str, body: &str) -> Result<Value, String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let text = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let _ = tcp.read(&mut [0u8; 4096]).await;
+                tcp.write_all(text.as_bytes()).await.unwrap();
+            });
+            json_or_error(hosted_client(5).unwrap().get(url).send().await.unwrap()).await
+        }
+        assert_eq!(answer("200 OK", r#"{"a":1}"#).await, Ok(json!({ "a": 1 })));
+        assert_eq!(answer("413 Too Large", r#"{"error":"too big"}"#).await, Err("too big".into()));
+        assert_eq!(answer("502 Bad Gateway", "<html>").await, Err("Request failed".into()));
     }
 
     #[cfg(unix)]

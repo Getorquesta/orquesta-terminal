@@ -220,7 +220,7 @@ pub async fn start_daemon(
         api_url
     };
 
-    let client = reqwest::Client::new();
+    let client = crate::cloud::share_client()?;
     let token_resp = client
         .post(format!("{base}/api/orquesta-cli/projects/{project_id}/agent-token"))
         .header("Authorization", format!("Bearer {cli_token}"))

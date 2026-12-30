@@ -5,6 +5,9 @@ use tauri::AppHandle;
 // ── PTY Sessions ─────────────────────────────────────────────────────────────
 
 pub struct PtySession {
+    /// Which spawn this is. An id can be started again while the reader of its
+    /// previous process is still winding down (see pty::end_session).
+    pub generation: u64,
     pub writer: Box<dyn std::io::Write + Send>,
     // Kept so the PTY can be resized after spawn (TUI apps like orquesta-cli
     // redraw based on the reported terminal size; a stale size garbles output).

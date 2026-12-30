@@ -4,10 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::state::{Alive, AppState, CloudConn, RdViewer, SharedTerminalInfo};
 
@@ -74,6 +76,27 @@ fn connect_error_message(frame: &str) -> String {
 /// awaiting IPC call never resolves.
 const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Same ceiling for the socket.io handshake that follows the upgrade: a relay
+/// that upgrades and then says nothing would hang the caller just the same.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Hard ceiling for one REST call about a share. The heartbeat makes them one
+/// after another, so a single server that never answers would stop them all.
+const REST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// HTTP client whose every request ends, answered or not.
+pub(crate) fn rest_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn share_client() -> Result<reqwest::Client, String> {
+    rest_client(REST_TIMEOUT)
+}
+
 /// Build a canonical connection key from the base parameters.
 pub fn conn_key(api_url: &str, token: &str, project_id: &str) -> String {
     format!("{api_url}:{token}:{project_id}")
@@ -118,40 +141,28 @@ pub struct CloudSocket {
     pub alive: Alive,
 }
 
-// ── connect_socket ────────────────────────────────────────────────────────────
+// ── handshake ─────────────────────────────────────────────────────────────────
 
-/// Establish a raw EIO4/Socket.io v4 WebSocket connection and return a
-/// `CloudSocket` whose `tx` channel drives the write half.
-///
-/// EIO4 handshake sequence:
-///   ← `0{...}` (ENGINE_OPEN)
-///   → `40{"auth":{"cliToken":"..."}}` (SOCKET_CONNECT)
-///   ← `40` (SOCKET_CONNECT_OK)
-///
-/// After the handshake a background task runs that:
-///   • replies to PING (`2`) with PONG (`3`)
-///   • dispatches `42[...]` Socket.io events to `handle_socketio_event`
-pub async fn connect_socket(
-    api_url: &str,
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Run the EIO4 handshake on a socket that has just been upgraded, giving up
+/// after `limit`.
+async fn handshake(
+    sink: &mut SplitSink<Ws, Message>,
+    stream: &mut SplitStream<Ws>,
     cli_token: &str,
-    project_id: &str,
-    state: Arc<AppState>,
-) -> Result<CloudSocket, String> {
-    let ws_base = to_ws_url(api_url);
-    let url = format!("{ws_base}/socket.io/?EIO=4&transport=websocket");
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(limit, handshake_frames(sink, stream, cli_token))
+        .await
+        .map_err(|_| "Cloud handshake timed out".to_string())?
+}
 
-    let (ws_stream, _) = tokio::time::timeout(
-        WS_CONNECT_TIMEOUT,
-        connect_async_tls_with_config(&url, None, false, None),
-    )
-    .await
-    .map_err(|_| format!("WS connect timed out: {ws_base}"))?
-    .map_err(|e| format!("WS connect failed: {e}"))?;
-
-    let (mut sink, mut stream) = ws_stream.split();
-
-    // ── EIO4 Handshake ────────────────────────────────────────────────────────
-
+async fn handshake_frames(
+    sink: &mut SplitSink<Ws, Message>,
+    stream: &mut SplitStream<Ws>,
+    cli_token: &str,
+) -> Result<(), String> {
     // 1. Receive ENGINE_OPEN  `0{"sid":"...","pingInterval":...,"pingTimeout":...}`
     let open_msg = stream
         .next()
@@ -188,6 +199,42 @@ pub async fn connect_socket(
     if !ok_text.starts_with("40") {
         return Err(format!("Unexpected SOCKET_CONNECT frame: {ok_text}"));
     }
+
+    Ok(())
+}
+
+// ── connect_socket ────────────────────────────────────────────────────────────
+
+/// Establish a raw EIO4/Socket.io v4 WebSocket connection and return a
+/// `CloudSocket` whose `tx` channel drives the write half.
+///
+/// EIO4 handshake sequence:
+///   ← `0{...}` (ENGINE_OPEN)
+///   → `40{"auth":{"cliToken":"..."}}` (SOCKET_CONNECT)
+///   ← `40` (SOCKET_CONNECT_OK)
+///
+/// After the handshake a background task runs that:
+///   • replies to PING (`2`) with PONG (`3`)
+///   • dispatches `42[...]` Socket.io events to `handle_socketio_event`
+pub async fn connect_socket(
+    api_url: &str,
+    cli_token: &str,
+    project_id: &str,
+    state: Arc<AppState>,
+) -> Result<CloudSocket, String> {
+    let ws_base = to_ws_url(api_url);
+    let url = format!("{ws_base}/socket.io/?EIO=4&transport=websocket");
+
+    let (ws_stream, _) = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        connect_async_tls_with_config(&url, None, false, None),
+    )
+    .await
+    .map_err(|_| format!("WS connect timed out: {ws_base}"))?
+    .map_err(|e| format!("WS connect failed: {e}"))?;
+
+    let (mut sink, mut stream) = ws_stream.split();
+    handshake(&mut sink, &mut stream, cli_token, HANDSHAKE_TIMEOUT).await?;
 
     // ── Spawn writer task ─────────────────────────────────────────────────────
 
@@ -554,7 +601,7 @@ pub async fn register_share(
         "status": "active",
     });
 
-    let client = reqwest::Client::new();
+    let client = share_client()?;
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {cli_token}"))
@@ -597,7 +644,7 @@ pub async fn patch_share(
         body["status"] = json!(s);
     }
 
-    let client = reqwest::Client::new();
+    let client = share_client()?;
     let resp = client
         .patch(&url)
         .header("Authorization", format!("Bearer {cli_token}"))
@@ -1653,5 +1700,58 @@ mod tests {
         assert!(v.frame.is_empty());
         assert_eq!(push_frame_chunk(&mut v, "tail", true, 8), None);
         assert_eq!(push_frame_chunk(&mut v, "next", true, 8).as_deref(), Some("next"));
+    }
+
+    /// Upgrade one connection, send `frames`, then stay open and silent.
+    async fn relay(frames: &'static [&'static str]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for f in frames {
+                ws.send(Message::Text((*f).into())).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        url
+    }
+
+    async fn try_handshake(frames: &'static [&'static str]) -> Result<(), String> {
+        let (ws, _) = tokio_tungstenite::connect_async(relay(frames).await).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let limit = std::time::Duration::from_millis(300);
+        // The outer limit only keeps a regression from hanging the suite.
+        tokio::time::timeout(limit * 20, handshake(&mut sink, &mut stream, "oclt_x", limit))
+            .await
+            .expect("the handshake never ended")
+    }
+
+    #[tokio::test]
+    async fn a_silent_relay_ends_the_handshake() {
+        assert_eq!(try_handshake(&[]).await.unwrap_err(), "Cloud handshake timed out");
+        assert_eq!(try_handshake(&["0{}"]).await.unwrap_err(), "Cloud handshake timed out");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_answers_is_accepted_or_refused() {
+        assert_eq!(try_handshake(&["0{}", "40{}"]).await, Ok(()));
+        assert_eq!(
+            try_handshake(&["0{}", r#"44{"message":"nope"}"#]).await.unwrap_err(),
+            "Cloud auth rejected: nope"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_ends_the_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let limit = std::time::Duration::from_millis(300);
+        let sent = tokio::time::timeout(limit * 20, rest_client(limit).unwrap().get(url).send());
+        assert!(sent.await.expect("the request never ended").unwrap_err().is_timeout());
     }
 }

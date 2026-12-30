@@ -173,16 +173,17 @@ export function useHostedAuth() {
     cancelRef.current = false
 
     const opened = await openAuthPage(authPageUrl)
-    if (opened === false) {
-      const msg = hasTauri()
-        ? "Couldn't open your browser — use the sign-in link below"
-        : 'Popup blocked — please allow popups for this site or use the token method below'
+    if (opened === false && hasTauri()) {
+      // Keep waiting: the link stays on screen and signing in through it works.
+      setError("Couldn't open your browser — open the sign-in link yourself")
+    } else if (opened === false) {
+      const msg = 'Popup blocked — please allow popups for this site or use the token method below'
       setError(msg)
       setLoading(false)
       setPendingAuthUrl(null)
       throw new Error(msg)
     }
-    const popup: Window | null = opened
+    const popup: Window | null = opened || null
 
     try {
       // Poll for result

@@ -2692,6 +2692,15 @@ function HostedHookPanel({
                         <><Cloud className="h-3.5 w-3.5" /> Sign in with browser</>
                       )}
                     </button>
+                    {hosted.pendingAuthUrl && hosted.error && (
+                      <input
+                        readOnly
+                        aria-label="Sign-in link"
+                        value={hosted.pendingAuthUrl}
+                        onFocus={e => e.currentTarget.select()}
+                        className="mt-1.5 h-8 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 font-mono text-[10px] text-zinc-300 focus:border-green-600/60 focus:outline-none"
+                      />
+                    )}
                     {hosted.pendingAuthUrl && (
                       <div className="mt-1.5 flex items-center justify-between gap-2">
                         <button

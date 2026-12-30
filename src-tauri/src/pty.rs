@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use portable_pty::{CommandBuilder, PtySize};
 use serde_json::json;
 use tauri::Emitter;
@@ -376,6 +378,21 @@ fn resolve_command(
     }
 }
 
+/// Numbers every spawn. See [`PtySession::generation`].
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Drop `session_id` now that the process of `generation` has exited. Returns
+/// false, touching nothing, when the id already belongs to a newer process:
+/// that one is still running, so the session has not ended.
+fn end_session(sessions: &Mutex<HashMap<String, PtySession>>, session_id: &str, generation: u64) -> bool {
+    let mut sessions = sessions.lock().unwrap();
+    if sessions.get(session_id).is_some_and(|s| s.generation != generation) {
+        return false;
+    }
+    sessions.remove(session_id);
+    true
+}
+
 /// Spawn a new PTY session and start streaming output to the frontend.
 pub async fn spawn_session(
     session_id: String,
@@ -456,11 +473,13 @@ pub async fn spawn_session(
         .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
 
     // Store session
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     {
         let mut sessions = state.sessions.lock().unwrap();
         sessions.insert(
             session_id.clone(),
             PtySession {
+                generation,
                 writer,
                 master: pair.master,
                 cli_type: cli_type.clone(),
@@ -491,7 +510,7 @@ pub async fn spawn_session(
     let state_clone = Arc::clone(&state);
     let sid = session_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        output_reader_loop(sid, reader, child, state_clone);
+        output_reader_loop(sid, generation, reader, child, state_clone);
     });
 
     Ok(json!({
@@ -503,6 +522,7 @@ pub async fn spawn_session(
 
 fn output_reader_loop(
     session_id: String,
+    generation: u64,
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send>,
     state: Arc<AppState>,
@@ -524,6 +544,11 @@ fn output_reader_loop(
             Ok(0) | Err(_) => {
                 // PTY closed — wait for exit status
                 let exit_code = child.wait().ok().map(|s| s.exit_code());
+
+                // Remove from sessions map, unless the id was started again.
+                if !end_session(&state.sessions, &session_id, generation) {
+                    break;
+                }
 
                 state
                     .app_handle
@@ -549,8 +574,6 @@ fn output_reader_loop(
                     });
                 }
 
-                // Remove from sessions map
-                state.sessions.lock().unwrap().remove(&session_id);
                 break;
             }
             Ok(n) => {
@@ -768,6 +791,39 @@ mod kill_tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!terminate_group(pid, std::time::Duration::from_millis(100)));
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn session(generation: u64) -> PtySession {
+        let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+        let master = portable_pty::native_pty_system().openpty(size).unwrap().master;
+        PtySession {
+            generation,
+            writer: Box::new(std::io::sink()),
+            master,
+            cli_type: "shell".into(),
+            cwd: String::new(),
+            pid: None,
+            killer: None,
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    #[test]
+    fn an_old_process_never_ends_the_session_that_replaced_it() {
+        let sessions = Mutex::new(HashMap::from([("s".to_string(), session(2))]));
+        assert!(!end_session(&sessions, "s", 1));
+        assert!(sessions.lock().unwrap().contains_key("s"));
+
+        assert!(end_session(&sessions, "s", 2));
+        assert!(sessions.lock().unwrap().is_empty());
+        // Closed by the user first: its end is still announced.
+        assert!(end_session(&sessions, "s", 2));
     }
 }
 
