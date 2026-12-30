@@ -142,8 +142,20 @@ fn write_state(state: &RenderState) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(path, json);
+        let _ = replace_file(&path, &json);
     }
+}
+
+/// Write beside `path` and rename over it: a process killed halfway leaves the
+/// previous state readable, not half a file that parses as "no state".
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn replace_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Append one line to the render log, rotating at 512 KB.
@@ -185,6 +197,8 @@ pub fn apply_render_mode() -> String {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
+    forget_inherited_software();
+
     // The user's own choice always wins, and is never persisted over: someone
     // debugging with an explicit variable does not want it remembered.
     if std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some() {
@@ -197,6 +211,9 @@ pub fn apply_render_mode() -> String {
         log_line("launch: ORQUESTA_FORCE_GPU set — clearing software mode and the failure count");
         let state = RenderState { last_launch: Some(now()), pending: true, ..RenderState::default() };
         write_state(&state);
+        // Once per launch from the shell: a restart inherits it, and would come
+        // back to the same driver crash forever.
+        std::env::remove_var("ORQUESTA_FORCE_GPU");
         return MODE_GPU.to_string();
     }
 
@@ -208,6 +225,7 @@ pub fn apply_render_mode() -> String {
 
     if launch.mode == MODE_SOFTWARE {
         std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        std::env::set_var(SOFTWARE_IS_OURS, "1");
     }
     PROBING.store(state.probing, Ordering::SeqCst);
 
@@ -223,6 +241,32 @@ pub fn apply_render_mode() -> String {
         state.unconfirmed
     ));
     launch.mode
+}
+
+/// Marks a LIBGL_ALWAYS_SOFTWARE that this module set. A restart inherits the
+/// environment, and without the mark our own choice would read as the user's.
+#[cfg(target_os = "linux")]
+const SOFTWARE_IS_OURS: &str = "ORQUESTA_RENDER_AUTO";
+
+#[cfg(target_os = "linux")]
+fn forget_inherited_software() {
+    if std::env::var_os(SOFTWARE_IS_OURS).is_some() {
+        std::env::remove_var(SOFTWARE_IS_OURS);
+        std::env::remove_var("LIBGL_ALWAYS_SOFTWARE");
+    }
+}
+
+/// Relaunch the app. Called from the main thread, `AppHandle::restart` skips
+/// the exit events, so what they do is done here first. Never returns.
+#[cfg(target_os = "linux")]
+fn relaunch(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    // Not a crash: keep the watchdog from reading the exit as one.
+    mark_shutdown();
+    if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
+        crate::cloud::stop_all_shares_blocking(&state);
+    }
+    app.restart();
 }
 
 /// This launch is a GPU retry that has not been confirmed yet.
@@ -571,7 +615,8 @@ fn escalate(app: &tauri::AppHandle, booted_mode: &str, what: &str) {
             "GPU retry failed — restarting in software, next retry in {} days",
             probe_interval_days(state.failed_probes)
         ));
-        app.restart();
+        relaunch(app);
+        return;
     }
 
     if booted_mode == MODE_SOFTWARE {
@@ -589,8 +634,7 @@ fn escalate(app: &tauri::AppHandle, booted_mode: &str, what: &str) {
     write_state(&state);
     log_line("restarting with LIBGL_ALWAYS_SOFTWARE=1");
 
-    // Never returns.
-    app.restart();
+    relaunch(app);
 }
 
 /// What the frontend needs to explain a degraded session to the user.
@@ -616,9 +660,7 @@ pub fn render_try_gpu(app: tauri::AppHandle) {
         let state = RenderState::default();
         write_state(&state);
         log_line("user asked to retry the GPU — relaunching");
-        // Not a crash: keep the watchdog from reading the exit as one.
-        mark_shutdown();
-        app.restart();
+        relaunch(&app);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = app;
@@ -658,6 +700,31 @@ mod tests {
             gpu_fingerprint: fp.map(Into::into),
             ..RenderState::default()
         }
+    }
+
+    #[test]
+    fn state_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("orq-render-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("render-state.json");
+        std::fs::write(&path, "a much longer previous content").unwrap();
+        replace_file(&path, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_our_own_software_choice_is_forgotten() {
+        std::env::remove_var(SOFTWARE_IS_OURS);
+        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        forget_inherited_software();
+        assert!(std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some(), "the user's own variable stays");
+        std::env::set_var(SOFTWARE_IS_OURS, "1");
+        forget_inherited_software();
+        assert!(std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none());
+        assert!(std::env::var_os(SOFTWARE_IS_OURS).is_none());
     }
 
     #[test]

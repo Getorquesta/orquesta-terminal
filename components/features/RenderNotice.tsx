@@ -17,6 +17,7 @@ import { markSoftwareRendering } from '@/lib/software-rendering'
 
 interface RenderDiagnostics {
   mode: string
+  software: boolean
   failures: number
   reason: string | null
   lastFailure: string | null
@@ -44,13 +45,16 @@ export function RenderNotice() {
 
         const diag: RenderDiagnostics = {
           mode: String(raw.mode ?? 'gpu'),
+          software: raw.software === true,
           failures: Number(raw.failures ?? 0),
           reason: (raw.reason as string) ?? null,
           lastFailure: (raw.last_failure as string) ?? null,
           logPath: (raw.log_path as string) ?? null,
         }
 
-        if (diag.mode !== 'software' || diag.failures === 0) return
+        // `mode` is what is stored for the next launch: it stays "software" while
+        // this one is retrying the GPU, so ask what this process really does.
+        if (diag.mode !== 'software' || !diag.software || diag.failures === 0) return
         if (localStorage.getItem(DISMISS_KEY) === (diag.lastFailure ?? 'unknown')) return
 
         setInfo(diag)
