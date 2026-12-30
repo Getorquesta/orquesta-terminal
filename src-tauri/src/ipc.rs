@@ -1146,6 +1146,23 @@ async fn json_or_error(resp: reqwest::Response) -> Result<Value, String> {
     Ok(json_body)
 }
 
+/// The server refuses anything larger (lib/upload.ts checks it before reading).
+const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+
+fn upload_bytes(data: String) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let too_large = || format!("File is larger than {} MB", MAX_UPLOAD_BYTES / 1024 / 1024);
+    // Checked on the text first, so an oversized one is never decoded.
+    if data.len() > MAX_UPLOAD_BYTES.div_ceil(3) * 4 {
+        return Err(too_large());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| "the file arrived damaged".to_string())?;
+    if bytes.len() > MAX_UPLOAD_BYTES { Err(too_large()) } else { Ok(bytes) }
+}
+
+/// Upload a file as multipart field `file`. `data` is its content in base64.
 #[tauri::command]
 pub async fn hosted_upload(
     url: String,
@@ -1156,12 +1173,16 @@ pub async fn hosted_upload(
 ) -> Result<Value, String> {
     let url = hosted_url(&url)?;
     let client = hosted_client(300)?;
-    let part = reqwest::multipart::Part::bytes(data.into_bytes())
-        .file_name(filename.unwrap_or_else(|| "upload".into()))
-        .mime_str(content_type.as_deref().unwrap_or("text/plain"))
+    // The name goes as browsers send it: the server's form parser refuses the
+    // whole upload over a percent-encoded "año.pdf" or a backslash-escaped quote.
+    let name = filename.unwrap_or_else(|| "upload".into())
+        .replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+    let part = reqwest::multipart::Part::bytes(upload_bytes(data)?)
+        .file_name(name)
+        .mime_str(content_type.as_deref().unwrap_or("application/octet-stream"))
         .map_err(|e| e.to_string())?;
 
-    let form = reqwest::multipart::Form::new().part("file", part);
+    let form = reqwest::multipart::Form::new().percent_encode_noop().part("file", part);
 
     let resp = client
         .post(url)
@@ -1190,6 +1211,92 @@ mod tests {
         ] {
             assert!(hosted_url(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Through Tauri's own argument parsing, with the names lib/upload.ts sends.
+    fn invoke_upload(args: Value) -> Result<Value, Value> {
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![super::hosted_upload])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let request = tauri::webview::InvokeRequest {
+            cmd: "hosted_upload".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }.parse().unwrap(),
+            body: args.into(),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(&webview, request).map(|b| b.deserialize().unwrap())
+    }
+
+    /// Answers one request and hands back everything it received.
+    fn receive_upload() -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 65536]);
+            loop {
+                let n = tcp.read(&mut chunk).unwrap();
+                assert!(n > 0, "closed before the whole body");
+                got.extend_from_slice(&chunk[..n]);
+                let Some(head) = got.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let text = String::from_utf8_lossy(&got[..head]).to_ascii_lowercase();
+                let len: usize = text.split("content-length: ").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+                if got.len() >= head + 4 + len {
+                    break;
+                }
+            }
+            let body = r#"{"attachment":{"id":"1"}}"#;
+            write!(tcp, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            got
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn a_binary_file_arrives_intact() {
+        use base64::Engine;
+        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        // A PNG signature, every byte value, and a full-size file.
+        let mut png = b"\x89PNG\r\n\x1a\n\0".to_vec();
+        png.extend(0..=255u8);
+        assert!(std::str::from_utf8(&png).is_err());
+        let full: Vec<u8> = (0..MAX_UPLOAD_BYTES).map(|i| (i * 31 % 251) as u8).collect();
+
+        for (file, mime) in [(&png, Some("image/png")), (&full, None), (&Vec::new(), None)] {
+            let (url, server) = receive_upload();
+            let answer = invoke_upload(json!({
+                "url": url, "token": "test-token", "data": encode(file), "filename": "año \"1\".png", "contentType": mime,
+            }));
+            assert_eq!(answer, Ok(json!({ "attachment": { "id": "1" } })));
+
+            let got = server.join().unwrap();
+            let start = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let part = got[start..].windows(4).position(|w| w == b"\r\n\r\n").unwrap() + start + 4;
+            let head = String::from_utf8(got[..part].to_vec()).unwrap();
+            assert!(head.to_ascii_lowercase().contains("authorization: bearer test-token"));
+            assert!(head.contains(r#"name="file"; filename="año %221%22.png""#), "{head}");
+            assert!(head.contains(&format!("Content-Type: {}", mime.unwrap_or("application/octet-stream"))), "{head}");
+            let end = got[part..].len() - got.rsplit(|b| *b == b'\n').nth(1).unwrap().len() - 3;
+            assert!(got[part..part + end] == file[..], "{} bytes changed on the way", file.len());
+        }
+    }
+
+    #[test]
+    fn a_bad_upload_never_leaves() {
+        let send = |data: Value| invoke_upload(json!({ "url": "http://127.0.0.1:1", "token": "t", "data": data }));
+        assert_eq!(send(json!("not base64!")), Err(json!("the file arrived damaged")));
+        // One byte over once decoded, and far over.
+        let over = MAX_UPLOAD_BYTES.div_ceil(3) * 4;
+        assert_eq!(send(json!("A".repeat(over))), Err(json!("File is larger than 20 MB")));
+        assert_eq!(send(json!("A".repeat(over + 4))), Err(json!("File is larger than 20 MB")));
+        assert!(send(json!([137, 80])).is_err());
     }
 
     #[tokio::test]

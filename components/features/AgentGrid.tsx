@@ -777,7 +777,9 @@ function TerminalCell({
       }
       const paste = () => {
         clipboardRead()
-          .then((t) => { if (t) socket?.emit('session:input', { sessionId: sessionIdRef.current, data: t }) })
+          .then((t) => { 
+            if (t && sessionIdRef.current) socket?.emit('session:input', { sessionId: sessionIdRef.current, data: t })
+          })
           .catch(() => {})
       }
       const onMouseUp = () => copySelection()
@@ -856,7 +858,7 @@ function TerminalCell({
         // Per-CLI launch config from Settings (skip-permissions flag + extra args).
         const launch = launchConfigFor(cliType)
         socket?.emit('session:start', {
-          sessionId, cellId, cliType, rows: term.rows, cols: term.cols,
+          sessionId, cliType, rows: term.rows, cols: term.cols,
           skipPermissions: launch.skipPermissions, extraArgs: launch.extraArgs,
           hostedApiUrl: hostedRef.current.apiUrl,
           hostedUserId: hostedRef.current.userId,
@@ -1103,7 +1105,7 @@ function TerminalCell({
       setAllowControl(false)
       return
     }
-    if (!hostedProjectId || !hostedToken) return
+    if (!hostedProjectId || !hostedToken || !hostedApiUrl) return
     setSharing(true)
     socket.emit('terminal:share', {
       sessionId: sessionIdRef.current,

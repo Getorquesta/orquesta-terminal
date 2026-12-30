@@ -1,10 +1,16 @@
+import { join } from 'node:path'
+import { readContract } from './ipc-contract'
+
 /**
  * Injected via page.addInitScript before every test.
  * Mocks window.__TAURI_INTERNALS__ so @tauri-apps/api/core's invoke() works
- * in a plain browser without a Tauri shell.
+ * in a plain browser without a Tauri shell. A call the real shell would reject
+ * for its arguments is rejected here too.
  */
 export const TAURI_MOCK_SCRIPT = `
 (function() {
+  const contract = ${JSON.stringify(readContract(join(__dirname, '..')))};
+
   const responses = {
     'session_start':              { ok: true },
     'session_end':                null,
@@ -42,7 +48,7 @@ export const TAURI_MOCK_SCRIPT = `
     'remote_detach':              null,
     'remote_end':                 null,
     'hosted_proxy':               {},
-    'hosted_upload':              { ok: true },
+    'hosted_upload':              { attachment: { id: 'mock', file_name: 'mock', file_size: 0, file_url: '', created_at: new Date().toISOString() } },
     'open_external_url':          null,
     'check_for_update':           { updateAvailable: false, current: '0.0.0', latest: null, url: '', notes: null, publishedAt: null },
     // A browser is never an AppImage/NSIS/.app install, so the update dialog
@@ -92,6 +98,25 @@ export const TAURI_MOCK_SCRIPT = `
       });
   };
 
+  function refuse(cmd, args) {
+    var spec = contract[cmd] || {};
+    // What crosses the bridge is JSON: undefined goes missing, NaN is null.
+    var sent = JSON.parse(JSON.stringify(args || {}));
+    for (var key in spec) {
+      var value = sent[key];
+      var kind = spec[key].kind;
+      if (value === undefined || value === null) {
+        if (spec[key].optional || (kind === 'json' && value === null)) continue;
+        return 'invalid args \`' + key + '\` for command \`' + cmd + '\`: missing required key ' + key;
+      }
+      var ok = kind === 'json' ? true
+        : kind === 'string[]' ? Array.isArray(value) && value.every(function (v) { return typeof v === 'string'; })
+        : typeof value === kind;
+      if (!ok) return 'invalid args \`' + key + '\` for command \`' + cmd + '\`: expected ' + kind;
+    }
+    return null;
+  }
+
   async function mockInvoke(cmd, args) {
     try { window.__tauriCalls.push({ cmd: cmd, args: args }); } catch (e) {}
     if (cmd === 'plugin:event|listen') {
@@ -103,6 +128,11 @@ export const TAURI_MOCK_SCRIPT = `
       return null;
     }
     await new Promise(r => setTimeout(r, 0));
+    var refusal = refuse(cmd, args);
+    if (refusal) {
+      console.error('[tauri-mock]', refusal);
+      throw refusal;
+    }
     if (Object.prototype.hasOwnProperty.call(responses, cmd)) {
       return responses[cmd];
     }

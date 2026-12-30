@@ -12,25 +12,15 @@ import {
   Bell, CheckCheck, Upload, Trash2, Download, FileText, Paperclip,
 } from 'lucide-react'
 import { hostedFetch } from '@/lib/tauri-proxy'
-import { invoke } from '@tauri-apps/api/core'
+import { hostedUpload, MAX_UPLOAD_MB } from '@/lib/upload'
 
 async function proxy<T>(apiUrl: string, token: string, path: string, method = 'GET', body?: unknown): Promise<T> {
   return hostedFetch<T>({ url: `${apiUrl}${path}`, token, method: method as 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT', body })
 }
 
-// Multipart upload goes through the Tauri hosted_upload command (the JSON
-// proxy above can't carry a file body).
-async function uploadFile<T>(apiUrl: string, token: string, path: string, file: File): Promise<T> {
-  const arrayBuffer = await file.arrayBuffer()
-  const bytes = Array.from(new Uint8Array(arrayBuffer))
-  return invoke<T>('hosted_upload', {
-    url: `${apiUrl}${path}`,
-    token,
-    fileName: file.name,
-    fileType: file.type,
-    fileBytes: bytes,
-  })
-}
+// Rust commands reject with a plain string, not an Error.
+const reason = (e: unknown, fallback: string) =>
+  e instanceof Error ? e.message : typeof e === 'string' && e ? e : fallback
 
 function relTime(iso: string): string {
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000)
@@ -486,7 +476,7 @@ export function RailFiles({ apiUrl, token, projectId }: { apiUrl: string; token:
       setFiles(data.attachments || [])
       setError(null)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load')
+      setError(reason(e, 'Failed to load'))
     } finally {
       setLoading(false)
     }
@@ -501,12 +491,12 @@ export function RailFiles({ apiUrl, token, projectId }: { apiUrl: string; token:
     setUploading(true)
     setError(null)
     try {
-      const { attachment } = await uploadFile<{ attachment: LibraryFile }>(
-        apiUrl, token, `/api/orquesta-cli/projects/${projectId}/attachments`, file,
+      const { attachment } = await hostedUpload<{ attachment: LibraryFile }>(
+        `${apiUrl}/api/orquesta-cli/projects/${projectId}/attachments`, token, file,
       )
       setFiles(prev => [attachment, ...prev])
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed')
+      setError(reason(err, 'Upload failed'))
     } finally {
       setUploading(false)
     }
@@ -519,7 +509,7 @@ export function RailFiles({ apiUrl, token, projectId }: { apiUrl: string; token:
       await proxy(apiUrl, token, `/api/orquesta-cli/projects/${projectId}/attachments?id=${encodeURIComponent(id)}`, 'DELETE')
     } catch (e) {
       setFiles(prev)
-      setError(e instanceof Error ? e.message : 'Delete failed')
+      setError(reason(e, 'Delete failed'))
     }
   }
 
@@ -583,7 +573,7 @@ export function RailFiles({ apiUrl, token, projectId }: { apiUrl: string; token:
           {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
           {uploading ? 'Uploading…' : 'Upload file'}
         </button>
-        <p className="mt-1 text-center text-[9px] text-zinc-600">Shared with the project · max 20 MB</p>
+        <p className="mt-1 text-center text-[9px] text-zinc-600">Shared with the project · max {MAX_UPLOAD_MB} MB</p>
       </div>
     </div>
   )

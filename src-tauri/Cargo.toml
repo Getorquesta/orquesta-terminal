@@ -41,6 +41,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 
 # Utilities
+base64     = "0.22"
 thiserror  = "2"
 anyhow     = "1"
 once_cell  = "1"
@@ -53,6 +54,10 @@ md-5       = "0.10"
 regex      = "1"
 log        = "0.4"
 env_logger = "0.11"
+
+[dev-dependencies]
+# The mock runtime, to call commands through Tauri's own argument parsing.
+tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(unix)'.dependencies]
 # kill(2) on a pane's process group (pty::kill_session).
