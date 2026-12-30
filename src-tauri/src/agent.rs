@@ -62,7 +62,7 @@ pub async fn list_external_sessions() -> Result<Value, String> {
                 .unwrap_or(0);
 
             let session_id = name.trim_end_matches(".jsonl").to_string();
-            let is_active = now - modified < 600_000; // active if modified in last 10 min
+            let is_active = now.saturating_sub(modified) < 600_000; // active if modified in last 10 min
 
             sessions.push(json!({
                 "id": session_id,

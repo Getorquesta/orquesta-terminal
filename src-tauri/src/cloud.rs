@@ -990,7 +990,7 @@ pub fn prune_stale_viewers(state: &Arc<AppState>) {
     let now = now_ms();
     let mut viewers = state.session_viewers.lock().unwrap();
     for session_viewers in viewers.values_mut() {
-        session_viewers.retain(|_, (_, last_seen)| now - *last_seen < 70_000);
+        session_viewers.retain(|_, (_, last_seen)| now.saturating_sub(*last_seen) < 70_000);
     }
 }
 

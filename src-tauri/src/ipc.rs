@@ -188,9 +188,8 @@ pub async fn hook_init_project(
 ) -> Result<Value, String> {
     let dir = hook_target_dir(cwd.as_deref());
 
-    // Guard: do not enroll $HOME
-    let home = dirs::home_dir().unwrap_or_default();
-    if dir == home {
+    // Guard: do not enroll $HOME, however the path to it is spelled
+    if is_home(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         return Ok(json!({
             "ok": false,
             "message": "Cannot enroll home directory — open this terminal in the project folder first.",
@@ -207,8 +206,7 @@ pub async fn hook_init_project(
         "apiUrl": api_url,
     });
     let orquesta_json = dir.join(".orquesta.json");
-    tokio::fs::write(&orquesta_json, serde_json::to_string_pretty(&config).unwrap() + "\n")
-        .await
+    write_private(&orquesta_json, &(serde_json::to_string_pretty(&config).unwrap() + "\n"))
         .map_err(|e| e.to_string())?;
 
     // .gitignore
@@ -237,7 +235,10 @@ pub async fn hook_init_project(
             .unwrap_or_else(|_| "{}".into());
         let mut settings: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
 
-        if settings["hooks"].is_null() {
+        if !settings.is_object() {
+            settings = json!({});
+        }
+        if !settings["hooks"].is_object() {
             settings["hooks"] = json!({});
         }
         let hooks = settings["hooks"].as_object_mut().unwrap();
@@ -311,6 +312,33 @@ pub async fn hook_init_project(
     }))
 }
 
+/// Replace `path` with a file only this user can read. The new file is renamed
+/// into place, so a link at `path` is replaced, never written through.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+fn is_home(dir: &std::path::Path) -> std::io::Result<bool> {
+    let real = dir.canonicalize()?;
+    Ok(dirs::home_dir().and_then(|h| h.canonicalize().ok()).is_some_and(|h| h == real))
+}
+
 fn hook_target_dir(cwd: Option<&str>) -> std::path::PathBuf {
     cwd.map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
@@ -380,13 +408,12 @@ pub async fn terminal_share(
     // Phase 5: Emit session:started on the cloud channel
     {
         let key = crate::cloud::conn_key(&api_url, &cli_token, &project_id);
-        let frame = format!(
-            r#"42["broadcast",{{"channel":"{channel}","event":"session:started","payload":{{"sessionId":"{session_id}","label":{},"cliType":"{cli_type_str}"}},"self":false}}]"#,
-            label
-                .as_deref()
-                .map(|l| format!(r#""{l}""#))
-                .unwrap_or_else(|| "null".into()),
-        );
+        let frame = crate::cloud::socketio_frame(&json!(["broadcast", {
+            "channel": channel,
+            "event": "session:started",
+            "payload": { "sessionId": session_id, "label": label, "cliType": cli_type_str },
+            "self": false,
+        }]));
         let tx_opt = {
             let conns = state.cloud_conns.lock().unwrap();
             conns.get(&key).map(|c| c.tx.clone())
@@ -1020,6 +1047,49 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String
 
 // ── Hosted Proxy ──────────────────────────────────────────────────────────────
 
+/// Where the signed-in account's token may be sent. The API URL is the user's
+/// to set (self-hosted servers, plain http on a LAN included), so there is no
+/// list of hosts; the hosted service is https only, and link-local addresses
+/// (cloud metadata) are never an Orquesta server.
+fn hosted_url(url: &str) -> Result<reqwest::Url, String> {
+    let bad = || "invalid API URL".to_string();
+    let url = reqwest::Url::parse(url).map_err(|_| bad())?;
+    let host = url.host_str().ok_or_else(bad)?.trim_end_matches('.').to_ascii_lowercase();
+    let hosted = host == "getorquesta.com" || host.ends_with(".getorquesta.com");
+    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok();
+    let link_local = match ip {
+        Some(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Some(std::net::IpAddr::V6(v6)) => {
+            v6.segments()[0] & 0xffc0 == 0xfe80 || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+        }
+        None => false,
+    };
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && !hosted);
+    if !scheme_ok || link_local || !url.username().is_empty() || url.password().is_some() {
+        return Err(bad());
+    }
+    Ok(url)
+}
+
+/// Client for calls that carry the token: redirects stay on the same origin.
+fn hosted_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same = attempt.previous().first().is_some_and(|u| u.origin() == attempt.url().origin());
+            if !same {
+                attempt.error("redirected to another origin")
+            } else if attempt.previous().len() > 5 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn hosted_proxy(
     url: String,
@@ -1027,22 +1097,19 @@ pub async fn hosted_proxy(
     method: Option<String>,
     body: Option<Value>,
 ) -> Result<Value, String> {
+    let url = hosted_url(&url)?;
     let method = method.unwrap_or_else(|| "GET".into());
     // Every caller awaits this from the UI thread, and sign-in polls it in a
     // loop — a request that never comes back would leave the button spinning
     // forever, so give the whole exchange a hard ceiling.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = hosted_client(20)?;
 
     let mut req = match method.to_uppercase().as_str() {
-        "POST"   => client.post(&url),
-        "PATCH"  => client.patch(&url),
-        "DELETE" => client.delete(&url),
-        "PUT"    => client.put(&url),
-        _        => client.get(&url),
+        "POST"   => client.post(url),
+        "PATCH"  => client.patch(url),
+        "DELETE" => client.delete(url),
+        "PUT"    => client.put(url),
+        _        => client.get(url),
     };
 
     req = req
@@ -1077,7 +1144,8 @@ pub async fn hosted_upload(
     filename: Option<String>,
     content_type: Option<String>,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::new();
+    let url = hosted_url(&url)?;
+    let client = hosted_client(300)?;
     let part = reqwest::multipart::Part::bytes(data.into_bytes())
         .file_name(filename.unwrap_or_else(|| "upload".into()))
         .mime_str(content_type.as_deref().unwrap_or("text/plain"))
@@ -1086,7 +1154,7 @@ pub async fn hosted_upload(
     let form = reqwest::multipart::Form::new().part("file", part);
 
     let resp = client
-        .post(&url)
+        .post(url)
         .header("Authorization", format!("Bearer {token}"))
         .multipart(form)
         .send()
@@ -1095,4 +1163,55 @@ pub async fn hosted_upload(
 
     let json_body: Value = resp.json().await.unwrap_or(json!({}));
     Ok(json_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_goes_to_an_api_url_only() {
+        for ok in ["https://getorquesta.com/api/x", "http://localhost:3000/api", "http://192.168.1.20:3000", "https://orquesta.example.com"] {
+            assert!(hosted_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://getorquesta.com/api", "http://eu.getorquesta.com", "file:///etc/passwd", "ftp://example.com",
+            "http://169.254.169.254/latest", "http://[fe80::1]/", "http://[::ffff:169.254.169.254]/",
+            "https://getorquesta.com@example.com/", "nope", "",
+        ] {
+            assert!(hosted_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_enrolment_file_is_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orq-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cfg, other) = (dir.join(".orquesta.json"), dir.join("other"));
+        std::fs::write(&other, "untouched").unwrap();
+        std::os::unix::fs::symlink(&other, &cfg).unwrap();
+
+        write_private(&cfg, "{}").unwrap();
+        let meta = std::fs::symlink_metadata(&cfg).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "untouched");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_is_recognised_through_a_link_too() {
+        let home = dirs::home_dir().unwrap();
+        let link = std::env::temp_dir().join(format!("orq-home-{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let through_link = is_home(&link);
+        std::fs::remove_file(&link).unwrap();
+        assert!(through_link.unwrap());
+        assert!(is_home(&home.join(".")).unwrap());
+        assert!(!is_home(&std::env::temp_dir()).unwrap());
+    }
 }

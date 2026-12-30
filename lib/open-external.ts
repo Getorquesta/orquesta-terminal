@@ -28,6 +28,20 @@ function hasTauri(): boolean {
  */
 const EXTERNAL_SCHEME = /^(?:https?:\/\/|mailto:)/i
 
+/**
+ * Links that run or render their own content instead of opening an address.
+ * Hrefs can come from the server (notifications, files, tickets), so these are
+ * stopped before the webview acts on them. URL parsing also undoes the spellings
+ * a prefix check misses (case, leading spaces, line breaks inside the scheme).
+ */
+export function isScriptHref(href: string): boolean {
+  try {
+    return ['javascript:', 'data:', 'vbscript:'].includes(new URL(href, 'https://base.invalid').protocol)
+  } catch {
+    return false
+  }
+}
+
 /** Open a URL outside the app. Resolves false when nothing could. */
 export async function openExternal(url: string): Promise<boolean> {
   if (!EXTERNAL_SCHEME.test(url)) return false
@@ -71,6 +85,11 @@ export function installExternalLinkHandler(): () => void {
   if (typeof document === 'undefined') return () => {}
 
   const onClick = (e: MouseEvent) => {
+    const link = (e.target as Element | null)?.closest?.('a[href]')
+    if (link && isScriptHref(link.getAttribute('href') || '')) {
+      e.preventDefault()
+      return
+    }
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return
     // `mailto:` anchors carry no `target="_blank"` — a mail link that opens a
     // blank tab is wrong in a browser — so they are matched on the href.
@@ -85,5 +104,9 @@ export function installExternalLinkHandler(): () => void {
   }
 
   document.addEventListener('click', onClick)
-  return () => document.removeEventListener('click', onClick)
+  document.addEventListener('auxclick', onClick)
+  return () => {
+    document.removeEventListener('click', onClick)
+    document.removeEventListener('auxclick', onClick)
+  }
 }

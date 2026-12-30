@@ -435,7 +435,8 @@ export function RailMail({ apiUrl, token }: { apiUrl: string; token: string }) {
             const cls = `block w-full rounded-lg border p-2 text-left transition-colors ${
               n.read_at ? 'border-zinc-800/60 bg-zinc-900/30' : 'border-zinc-800 bg-zinc-800/40 hover:bg-zinc-800/70'
             }`
-            return n.link ? (
+            // A path on the dashboard; anything else could change the host.
+            return n.link?.startsWith('/') ? (
               <a
                 key={n.id}
                 href={`${apiUrl}${n.link}`}

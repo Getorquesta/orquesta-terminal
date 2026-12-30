@@ -194,10 +194,7 @@ pub async fn worktree_create(cwd: &str, name: Option<String>) -> Result<Value, S
         Some(s) => format!("{s}-{}", &stamp[stamp.len() - 4..]),
         None => format!("pane-{stamp}"),
     };
-    let parent = dirs::home_dir()
-        .ok_or("No home directory")?
-        .join(".orquesta")
-        .join("worktrees")
+    let parent = worktrees_dir()?
         .join(if repo.is_empty() { "repo".into() } else { repo });
     std::fs::create_dir_all(&parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     let path = parent.join(&leaf);
@@ -216,11 +213,25 @@ pub async fn worktree_create(cwd: &str, name: Option<String>) -> Result<Value, S
     }))
 }
 
+/// Where `worktree_create` puts every worktree.
+fn worktrees_dir() -> Result<PathBuf, String> {
+    Ok(dirs::home_dir().ok_or("No home directory")?.join(".orquesta").join("worktrees"))
+}
+
+/// `dir` with links resolved, if it is inside `base`: only worktrees this app
+/// created are its to delete.
+fn managed_worktree(dir: &Path, base: &Path) -> Result<PathBuf, String> {
+    match (dir.canonicalize(), base.canonicalize()) {
+        (Ok(d), Ok(b)) if d != b && d.starts_with(&b) => Ok(d),
+        _ => Err("Not a worktree created by Orquesta Terminal".into()),
+    }
+}
+
 /// Remove a pane's worktree. Refuses (unless `force`) when it holds uncommitted
 /// work, so closing a pane can't silently throw an agent's changes away. The
 /// branch is kept: its commits stay reachable for merging later.
 pub async fn worktree_remove(path: &str, force: bool) -> Result<Value, String> {
-    let dir = dir_of(path)?;
+    let dir = managed_worktree(&dir_of(path)?, &worktrees_dir()?)?;
     let root = main_root(&dir).await?;
     if root.as_path() == dir.as_path() {
         return Err("Refusing to remove the main checkout".into());
@@ -231,9 +242,10 @@ pub async fn worktree_remove(path: &str, force: bool) -> Result<Value, String> {
             return Ok(json!({ "ok": false, "dirty": true, "error": "Worktree has uncommitted changes" }));
         }
     }
+    let dir_s = dir.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
     if force { args.push("--force"); }
-    args.push(path);
+    args.push(&dir_s);
     git_ok(&root, &args).await?;
     Ok(json!({ "ok": true }))
 }
@@ -243,6 +255,9 @@ pub async fn worktree_remove(path: &str, force: bool) -> Result<Value, String> {
 /// merge-base is used so the panel shows only what this pane's agent changed.
 pub async fn diff(cwd: &str, base: Option<String>) -> Result<Value, String> {
     let dir = dir_of(cwd)?;
+    if base.as_deref().is_some_and(|b| b.starts_with('-')) {
+        return Err("Invalid base".into());
+    }
     let target = match base.as_deref().filter(|b| !b.is_empty()) {
         Some(b) => git_ok(&dir, &["merge-base", "HEAD", b]).await.unwrap_or_else(|_| b.to_string()),
         None => "HEAD".to_string(),
@@ -279,4 +294,39 @@ pub async fn diff(cwd: &str, base: Option<String>) -> Result<Value, String> {
         truncated = true;
     }
     Ok(json!({ "ok": true, "diff": text, "base": target, "truncated": truncated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_worktrees_are_removable() {
+        let tmp = std::env::temp_dir().join(format!("orq-git-{}", uuid::Uuid::new_v4()));
+        let base = tmp.join("worktrees");
+        let ours = base.join("repo").join("pane");
+        let other = tmp.join("other");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert!(managed_worktree(&ours, &base).is_ok());
+        assert!(managed_worktree(&base, &base).is_err());
+        assert!(managed_worktree(&other, &base).is_err());
+        assert!(managed_worktree(&base.join("..").join("other"), &base).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, base.join("link")).unwrap();
+            assert!(managed_worktree(&base.join("link"), &base).is_err());
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_diff_base_is_never_an_option() {
+        let tmp = std::env::temp_dir();
+        let out = tmp.join(format!("orq-git-{}", uuid::Uuid::new_v4()));
+        let res = diff(&tmp.to_string_lossy(), Some(format!("--output={}", out.display()))).await;
+        assert_eq!(res.unwrap_err(), "Invalid base");
+        assert!(!out.exists());
+    }
 }
